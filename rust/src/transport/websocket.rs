@@ -1,7 +1,8 @@
 use crate::store::runtime::runtime;
 use crate::store::websocket_store::{insert_websocket, WebSocketCommand};
-use crate::transport::client::{websocket_client, without_alps};
+use crate::transport::client::{route_request, websocket_client};
 use crate::transport::headers::{build_orig_header_map, plan_websocket_headers};
+use crate::transport::profile::RequestProfile;
 use crate::transport::types::{WebSocketConnectOptions, WebSocketConnection, WebSocketReadResult};
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -252,17 +253,16 @@ fn is_tls_url(url: &str) -> bool {
 pub(crate) async fn make_websocket(
     options: WebSocketConnectOptions,
 ) -> Result<WebSocketConnection> {
-    let stored_client = websocket_client(&options).await?;
-    let client = stored_client.client;
-    let profile_headers = stored_client.profile_headers;
+    let client = websocket_client(&options).await?;
     let WebSocketConnectOptions {
-        client_id: _,
+        client_id,
         client_cache_key: _,
         url,
         emulation,
+        emulation_key,
         headers,
         orig_headers,
-        proxy: _,
+        proxy,
         disable_system_proxy: _,
         dns: _,
         timeout: _,
@@ -281,33 +281,26 @@ pub(crate) async fn make_websocket(
         accept_unmasked_frames,
         max_frame_size,
         max_message_size,
-        local_bind: _,
+        local_bind,
         tls_identity: _,
         certificate_authority: _,
         tls_debug: _,
         tls_danger: _,
     } = options;
 
-    let mut request = client.websocket(&url);
-
+    let profile = RequestProfile::for_request(client_id, &emulation_key, emulation);
     // An HTTP/1.1 handshake makes wreq offer only `http/1.1` in ALPN, so the profile's `h2` ALPS
-    // entry has to go for this connection. That takes per-request TLS options, built from this
-    // call's profile; they are only used when its headers match the cached client's, i.e. it is
-    // the profile the client was built with (the random modes resolve a new one per call).
+    // entry has to go for this connection.
     let http2 = http_version.map_or(force_http2, |version| version == Version::HTTP_2);
-    if !http2 && is_tls_url(&url) && emulation.headers == *profile_headers {
-        let mut emulation = emulation;
-        if without_alps(&mut emulation) {
-            emulation.headers.clear();
-            emulation.orig_headers = Default::default();
-            request = request.emulation(emulation);
-        }
-    }
+    let mut request = client
+        .websocket(&url)
+        .emulation(profile.emulation(!http2 && is_tls_url(&url)));
+    request = route_request!(request, proxy.as_deref(), local_bind);
 
     let plan = plan_websocket_headers(
         headers,
         &orig_headers,
-        &profile_headers,
+        &profile.headers,
         !disable_default_headers,
     );
     let orig_headers = build_orig_header_map(&plan.order);

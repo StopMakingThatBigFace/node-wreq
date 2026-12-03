@@ -38,10 +38,11 @@ const SYSTEM_PROXY_ENV = [
 
 /**
  * The native builder reads the proxy environment when a client is built, so a cached client would
- * otherwise keep using the proxy that was configured when it was first created.
+ * otherwise keep using the proxy that was configured when it was first created. It applies to
+ * every request of the client that has no `proxy` of its own.
  */
 function readSystemProxyEnv(options: NativeClientOptions): unknown {
-  if (options.proxy !== undefined || options.disableSystemProxy) {
+  if (options.disableSystemProxy) {
     return undefined;
   }
 
@@ -53,21 +54,18 @@ function readSystemProxyEnv(options: NativeClientOptions): unknown {
 }
 
 /**
- * Builds the key under which the native layer caches a client for one owner. Every option that
- * the native client builder reads must be part of it: options missing here would let two
- * different configurations (for example two proxies) share one client.
+ * Builds the key under which the native layer caches a client for one owner. It covers exactly
+ * the options that exist only on the native client builder: options missing here would let two
+ * different configurations (for example two TLS identities) share one client.
+ *
+ * Browser profiles, proxies, local addresses and the HTTP version are sent with each request
+ * instead; wreq keeps their connections and TLS sessions apart within one client, so they are
+ * deliberately not part of the key.
  */
 export function createNativeClientCacheKey(options: NativeClientOptions): string {
   const isWebSocket = 'protocols' in options;
   const material = JSON.stringify({
     transport: isWebSocket ? 'websocket' : 'http',
-    browser: options.browser,
-    browserMode: options.browserMode,
-    browserPlatform: options.browserPlatform,
-    browserHttp2: options.browserHttp2,
-    browserHeaders: options.browserHeaders,
-    emulationJson: options.emulationJson,
-    proxy: options.proxy,
     disableSystemProxy: options.disableSystemProxy,
     systemProxyEnv: readSystemProxyEnv(options),
     dns: options.dns,
@@ -78,13 +76,6 @@ export function createNativeClientCacheKey(options: NativeClientOptions): string
     poolMaxIdlePerHost: options.poolMaxIdlePerHost,
     poolMaxSize: options.poolMaxSize,
     tlsSessionCacheCapacity: options.tlsSessionCacheCapacity,
-    http1Only: 'http1Only' in options ? options.http1Only : undefined,
-    http2Only: 'http2Only' in options ? options.http2Only : undefined,
-    forceHttp2: isWebSocket ? options.forceHttp2 : undefined,
-    httpVersion: isWebSocket ? options.httpVersion : undefined,
-    localAddress: options.localAddress,
-    localAddresses: options.localAddresses,
-    interface: options.interface,
     tlsIdentity: options.tlsIdentity,
     ca: options.ca,
     tlsDebug: options.tlsDebug,

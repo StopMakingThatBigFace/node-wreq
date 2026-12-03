@@ -440,10 +440,11 @@ pub(crate) fn js_value_to_header_tuples(
     Ok(tuples)
 }
 
+/// Resolves the browser profile of a call, together with a key naming the options it came from.
 fn js_object_to_emulation(
     cx: &mut FunctionContext,
     obj: Handle<JsObject>,
-) -> NeonResult<wreq::Emulation> {
+) -> NeonResult<(wreq::Emulation, String)> {
     let browser =
         get_string(cx, obj, "browser", "browser")?.unwrap_or_else(|| "chrome_149".to_string());
     let mode =
@@ -453,6 +454,9 @@ fn js_object_to_emulation(
     let headers = get_bool(cx, obj, "browserHeaders", "browser.headers")?;
     let emulation_json = get_string(cx, obj, "emulationJson", "emulationJson")?;
 
+    let key =
+        serde_json::json!([browser, mode, platform, http2, headers, emulation_json]).to_string();
+
     resolve_emulation(
         parse_browser_emulation(&browser),
         &mode,
@@ -461,6 +465,7 @@ fn js_object_to_emulation(
         headers,
         emulation_json.as_deref(),
     )
+    .map(|emulation| (emulation, key))
     .or_else(|error| cx.throw_error(format!("{:#}", error)))
 }
 
@@ -604,7 +609,7 @@ pub(crate) fn js_object_to_request_options(
     let url = url.value(cx);
     let (client_id, client_cache_key) = js_object_to_client_identity(cx, obj)?;
 
-    let emulation = js_object_to_emulation(cx, obj)?;
+    let (emulation, emulation_key) = js_object_to_emulation(cx, obj)?;
 
     let method = get_string(cx, obj, "method", "method")?.unwrap_or_else(|| "GET".to_string());
 
@@ -699,6 +704,7 @@ pub(crate) fn js_object_to_request_options(
         client_cache_key,
         url,
         emulation,
+        emulation_key,
         headers,
         orig_headers,
         method,
@@ -736,7 +742,7 @@ pub(crate) fn js_object_to_websocket_options(
     let url = url.value(cx);
     let (client_id, client_cache_key) = js_object_to_client_identity(cx, obj)?;
 
-    let emulation = js_object_to_emulation(cx, obj)?;
+    let (emulation, emulation_key) = js_object_to_emulation(cx, obj)?;
 
     let headers = obj
         .get_opt(cx, "headers")?
@@ -833,6 +839,7 @@ pub(crate) fn js_object_to_websocket_options(
         client_cache_key,
         url,
         emulation,
+        emulation_key,
         headers,
         orig_headers,
         proxy,

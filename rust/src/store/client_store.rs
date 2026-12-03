@@ -1,25 +1,16 @@
+use crate::transport::profile::RequestProfile;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use wreq::header::HeaderMap;
+use std::sync::{Mutex, OnceLock};
 use wreq::Client;
 
-/// A native client together with the default headers of the profile it was built with.
+/// Most clients (and most resolved profiles) one owner keeps; the least recently used one is
+/// dropped beyond that.
 ///
-/// The headers are kept next to the client because the profile of a request is resolved again on
-/// every call: in the random modes that yields a different browser each time, while the cached
-/// client keeps the TLS and HTTP/2 fingerprint of the first one.
-#[derive(Clone)]
-pub struct StoredClient {
-    pub client: Client,
-    pub profile_headers: Arc<HeaderMap>,
-}
-
-/// Most clients one owner keeps; the least recently used one is dropped beyond that.
-///
-/// Every distinct transport configuration (each proxy, TLS identity, emulation, ...) gets its own
-/// client with its own connection pool and TLS session cache, so a caller rotating through many
-/// proxies would otherwise accumulate them forever. Requests already running on an evicted client
-/// keep it alive (`wreq::Client` is reference counted) and finish normally.
+/// Proxies, browser profiles and local addresses are per-request options in wreq, so an owner
+/// only needs another client for options that exist on the client builder alone (DNS, TLS
+/// identity and trust, timeouts and pool limits). The bound is a safety net for callers that vary
+/// those per request. Requests already running on an evicted client keep it alive (`wreq::Client`
+/// is reference counted) and finish normally.
 pub const MAX_CLIENTS_PER_OWNER: usize = 64;
 
 struct Entry<T> {
@@ -96,25 +87,39 @@ impl<T: Clone> ClientCache<T> {
     }
 }
 
-static CLIENTS: OnceLock<Mutex<ClientCache<StoredClient>>> = OnceLock::new();
+type Shared<T> = OnceLock<Mutex<ClientCache<T>>>;
 
-fn clients() -> std::sync::MutexGuard<'static, ClientCache<StoredClient>> {
-    CLIENTS
+static CLIENTS: Shared<Client> = OnceLock::new();
+static PROFILES: Shared<RequestProfile> = OnceLock::new();
+
+fn lock<T: Clone>(cache: &'static Shared<T>) -> std::sync::MutexGuard<'static, ClientCache<T>> {
+    cache
         .get_or_init(|| Mutex::new(ClientCache::new(MAX_CLIENTS_PER_OWNER)))
         .lock()
         .unwrap_or_else(|error| error.into_inner())
 }
 
-pub fn get_client(owner: u64, key: &str) -> Option<StoredClient> {
-    clients().get(owner, key)
+pub fn get_client(owner: u64, key: &str) -> Option<Client> {
+    lock(&CLIENTS).get(owner, key)
 }
 
-pub fn insert_client(owner: u64, key: String, client: StoredClient) -> StoredClient {
-    clients().insert(owner, key, client)
+pub fn insert_client(owner: u64, key: String, client: Client) -> Client {
+    lock(&CLIENTS).insert(owner, key, client)
 }
 
+pub fn get_profile(owner: u64, key: &str) -> Option<RequestProfile> {
+    lock(&PROFILES).get(owner, key)
+}
+
+pub fn insert_profile(owner: u64, key: String, profile: RequestProfile) -> RequestProfile {
+    lock(&PROFILES).insert(owner, key, profile)
+}
+
+/// Releases everything an owner keeps: its clients and the profiles it resolved.
 pub fn remove_clients(owner: u64) -> bool {
-    clients().remove_owner(owner)
+    let had_profiles = lock(&PROFILES).remove_owner(owner);
+
+    lock(&CLIENTS).remove_owner(owner) || had_profiles
 }
 
 #[cfg(test)]
@@ -174,6 +179,8 @@ mod tests {
 
     #[test]
     fn evicted_values_stay_usable_by_their_holders() {
+        use std::sync::Arc;
+
         let mut cache = ClientCache::new(1);
         let held = cache.insert(1, "a".into(), Arc::new(7));
 

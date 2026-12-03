@@ -977,21 +977,25 @@ settings remain intact.
 ### native connection and TLS-session pools
 
 `createClient()` reuses the underlying native `wreq::Client`, including HTTP keep-alive connections
-and TLS sessions. Builder-affecting per-request overrides automatically get an isolated client
-variant so a proxy, DNS, TLS, or browser change cannot reuse an incompatible pool.
+and TLS sessions. The browser profile, proxy, local address and HTTP version travel with each
+request, and wreq keeps their connections and TLS sessions apart inside one client: requests through
+two proxies, or with two profiles, never share a connection, and switching proxies per request does
+not create new clients. Only options that exist on the native client builder alone (DNS, TLS
+identity and trust, `connectTimeout`, `tcpLinger`, pool limits, the system-proxy switch) get a
+client variant of their own.
 
-Top-level `fetch()` calls (and WebSockets opened without a client) do the same through one implicit, process-wide owner: calls with the same
-transport options share connections and TLS sessions, the way requests from one browser profile
-do (cookies are never shared; they live in the cookie jar you pass). With `browser: { mode:
-'random' }` or `'weighted-random'`, each top-level call instead gets its own client, so it keeps
-one identity across its redirects and retries while separate calls still draw separate identities;
-use a `createClient()` instance to keep one random identity across calls. Proxy environment
-variables (`HTTP_PROXY`, `NO_PROXY`, ...) are part of the client key, but operating-system proxy
-settings are read only when a native client is built.
+Top-level `fetch()` calls (and WebSockets opened without a client) do the same through one implicit,
+process-wide owner: calls with the same options share connections and TLS sessions, the way
+requests from one browser profile do (cookies are never shared; they live in the cookie jar you
+pass). In `browser: { mode: 'random' }` or `'weighted-random'` a client picks one profile and keeps
+it, so each top-level call in those modes gets its own client: it keeps one identity across its
+redirects and retries while separate calls still draw separate identities. Use a `createClient()`
+instance to keep one random identity across calls. Proxy environment variables (`HTTP_PROXY`,
+`NO_PROXY`, ...) are part of the client key, but operating-system proxy settings are read only when
+a native client is built.
 
-Each owner keeps at most 64 client variants and drops the least recently used one beyond that, so
-rotating through many proxies does not accumulate pools forever. Requests already running on a
-dropped variant finish normally.
+Each owner keeps at most 64 client variants (and 64 resolved profiles) and drops the least recently
+used one beyond that; requests already running on a dropped variant finish normally.
 
 ```ts
 const client = createClient({

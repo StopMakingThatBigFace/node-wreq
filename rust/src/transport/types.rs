@@ -111,6 +111,8 @@ pub struct RequestOptions {
     pub client_cache_key: Option<String>,
     pub url: String,
     pub emulation: Emulation,
+    /// Identifies the options `emulation` was resolved from; see `RequestProfile`.
+    pub emulation_key: String,
     pub headers: Vec<(String, String)>,
     pub orig_headers: Vec<String>,
     pub method: String,
@@ -156,6 +158,8 @@ pub struct WebSocketConnectOptions {
     pub client_cache_key: Option<String>,
     pub url: String,
     pub emulation: Emulation,
+    /// Identifies the options `emulation` was resolved from; see `RequestProfile`.
+    pub emulation_key: String,
     pub headers: Vec<(String, String)>,
     pub orig_headers: Vec<String>,
     pub proxy: Option<String>,

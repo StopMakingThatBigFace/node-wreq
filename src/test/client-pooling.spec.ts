@@ -186,7 +186,7 @@ describe('native client pooling', () => {
     assert.strictEqual(new Set(hits.map((hit) => hit.socket)).size, 1);
   });
 
-  test('top-level calls with different transport options get different clients', async () => {
+  test('top-level calls with different transport options do not share connections', async () => {
     origin.takeHits();
 
     const plain = await socketOf(await fetch(origin.url('/socket'), { proxy: false }));
@@ -194,7 +194,7 @@ describe('native client pooling', () => {
       await fetch(origin.url('/socket'), { proxy: false, http1Only: true })
     );
 
-    assert.notStrictEqual(http1, plain, 'a different option set must not reuse the pool');
+    assert.notStrictEqual(http1, plain, 'a different protocol must not reuse the connection');
 
     firstProxy.takeHits();
     secondProxy.takeHits();
@@ -235,6 +235,31 @@ describe('native client pooling', () => {
     assert.ok(identities.size > 1, 'separate calls should still draw separate identities');
   });
 
+  test('one client keeps connections of different browser profiles apart', async () => {
+    const client = createClient({ proxy: false });
+
+    try {
+      const chrome = { browser: { profile: 'chrome_149' as const } };
+      const firefox = { browser: { profile: 'firefox_150' as const } };
+      const tweaked = { ...chrome, tlsOptions: { greaseEnabled: false } };
+
+      const first = await socketOf(await client.fetch(origin.url('/socket'), chrome));
+
+      assert.strictEqual(
+        await socketOf(await client.fetch(origin.url('/socket'), chrome)),
+        first,
+        'the same profile should reuse its connection'
+      );
+
+      const other = await socketOf(await client.fetch(origin.url('/socket'), firefox));
+      const adjusted = await socketOf(await client.fetch(origin.url('/socket'), tweaked));
+
+      assert.strictEqual(new Set([first, other, adjusted]).size, 3);
+    } finally {
+      client.close();
+    }
+  });
+
   test('evicts least recently used client variants and finishes in-flight requests', async () => {
     const client = createClient({ proxy: false, http1Only: true });
 
@@ -263,7 +288,7 @@ describe('native client pooling', () => {
     }
   });
 
-  test('cache key covers every native client-builder input', () => {
+  test('cache key covers exactly the native client-builder inputs', () => {
     const request: NativeRequestOptions = { url: 'http://127.0.0.1/', method: 'GET', headers: [] };
     const websocket: NativeWebSocketConnectOptions = {
       url: 'ws://127.0.0.1/',
@@ -273,13 +298,6 @@ describe('native client pooling', () => {
     };
 
     const builderInputs: Array<[keyof NativeRequestOptions, unknown]> = [
-      ['browser', 'chrome_131'],
-      ['browserMode', 'random'],
-      ['browserPlatform', 'linux'],
-      ['browserHttp2', false],
-      ['browserHeaders', false],
-      ['emulationJson', '{}'],
-      ['proxy', 'http://127.0.0.1:1'],
       ['disableSystemProxy', true],
       ['dns', { servers: ['1.1.1.1'] }],
       ['connectTimeout', 5],
@@ -288,11 +306,6 @@ describe('native client pooling', () => {
       ['poolMaxIdlePerHost', 1],
       ['poolMaxSize', 1],
       ['tlsSessionCacheCapacity', 1],
-      ['http1Only', true],
-      ['http2Only', true],
-      ['localAddress', '127.0.0.1'],
-      ['localAddresses', { ipv4: '127.0.0.1' }],
-      ['interface', 'lo0'],
       ['tlsIdentity', { cert: 'cert', key: 'key' }],
       ['ca', { certs: ['ca'] }],
       ['tlsDebug', { peerCertificates: true }],
@@ -309,11 +322,31 @@ describe('native client pooling', () => {
       );
     }
 
-    // Per-request options must not split the pool.
-    assert.strictEqual(
-      createNativeClientCacheKey({ ...request, url: 'http://example.com/', timeout: 1 }),
-      baseKey
-    );
+    // wreq takes these per request and keeps their connections apart within one client.
+    const perRequestInputs: Array<[keyof NativeRequestOptions, unknown]> = [
+      ['url', 'http://example.com/'],
+      ['timeout', 1],
+      ['browser', 'chrome_131'],
+      ['browserMode', 'random'],
+      ['browserPlatform', 'linux'],
+      ['browserHttp2', false],
+      ['browserHeaders', false],
+      ['emulationJson', '{}'],
+      ['proxy', 'http://127.0.0.1:1'],
+      ['http1Only', true],
+      ['http2Only', true],
+      ['localAddress', '127.0.0.1'],
+      ['localAddresses', { ipv4: '127.0.0.1' }],
+      ['interface', 'lo0'],
+    ];
+
+    for (const [name, value] of perRequestInputs) {
+      assert.strictEqual(
+        createNativeClientCacheKey({ ...request, [name]: value } as NativeRequestOptions),
+        baseKey,
+        `${name} is a per-request option and must not need a client of its own`
+      );
+    }
 
     const previousProxy = process.env.HTTP_PROXY;
 
@@ -344,7 +377,10 @@ describe('native client pooling', () => {
     );
 
     assert.doesNotMatch(
-      createNativeClientCacheKey({ ...request, proxy: 'http://user:secret@127.0.0.1:1' }),
+      createNativeClientCacheKey({
+        ...request,
+        tlsIdentity: { pfx: Buffer.from('pfx'), passphrase: 'secret' },
+      }),
       /secret/,
       'credentials should not be kept in the native store'
     );
