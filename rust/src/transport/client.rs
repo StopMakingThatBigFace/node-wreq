@@ -1,4 +1,4 @@
-use crate::store::client_store::{get_client, insert_client};
+use crate::store::client_store::{get_client, insert_client, StoredClient};
 use crate::transport::dns::configure_client_builder as configure_dns;
 use crate::transport::tls::configure_client_builder as configure_tls;
 use crate::transport::types::{
@@ -6,6 +6,7 @@ use crate::transport::types::{
     TlsDangerOptions, TlsDebugOptions, TlsIdentityOptions, WebSocketConnectOptions,
 };
 use anyhow::{Context, Result};
+use std::sync::Arc;
 use std::time::Duration;
 use wreq::tls::session::LruTlsSessionCache;
 use wreq::{Client, Emulation};
@@ -88,15 +89,15 @@ impl From<&WebSocketConnectOptions> for ClientConfig {
     }
 }
 
-pub async fn request_client(options: &RequestOptions) -> Result<Client> {
+pub async fn request_client(options: &RequestOptions) -> Result<StoredClient> {
     resolve_client(ClientConfig::from(options)).await
 }
 
 pub async fn websocket_client(options: &WebSocketConnectOptions) -> Result<Client> {
-    resolve_client(ClientConfig::from(options)).await
+    Ok(resolve_client(ClientConfig::from(options)).await?.client)
 }
 
-async fn resolve_client(config: ClientConfig) -> Result<Client> {
+async fn resolve_client(config: ClientConfig) -> Result<StoredClient> {
     if let (Some(owner), Some(key)) = (config.owner, config.cache_key.as_deref()) {
         if let Some(client) = get_client(owner, key) {
             return Ok(client);
@@ -105,7 +106,11 @@ async fn resolve_client(config: ClientConfig) -> Result<Client> {
 
     let owner = config.owner;
     let cache_key = config.cache_key.clone();
-    let client = build_client(config).await?;
+    let profile_headers = Arc::new(config.emulation.headers.clone());
+    let client = StoredClient {
+        client: build_client(config).await?,
+        profile_headers,
+    };
 
     Ok(match (owner, cache_key) {
         (Some(owner), Some(key)) => insert_client(owner, key, client),

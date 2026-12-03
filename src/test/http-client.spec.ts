@@ -3,8 +3,22 @@ import { describe, test } from 'node:test';
 import { Request as WreqRequest, createClient, fetch, getProfiles } from '../node-wreq';
 import { setupLocalTestServer } from './helpers/local-server';
 
+function namesOf(rawHeaders: string[]): string[] {
+  return rawHeaders.filter((_, index) => index % 2 === 0);
+}
+
 describe('http client', () => {
   const { getBaseUrl } = setupLocalTestServer();
+
+  const fetchRawHeaders = async (init?: {
+    compress?: boolean;
+    headers?: Record<string, string>;
+  }): Promise<string[]> => {
+    const response = await fetch(`${getBaseUrl()}/headers/raw`, init);
+    const body = await response.json<{ rawHeaders: string[] }>();
+
+    return body.rawHeaders;
+  };
 
   test('should return available browser profiles', () => {
     const profiles = getProfiles();
@@ -468,6 +482,71 @@ describe('http client', () => {
       fromBase: true,
       fromOverride: true,
     });
+  });
+
+  test('should keep overridden profile headers in the profile order', async () => {
+    const profileOrder = namesOf(await fetchRawHeaders());
+    const overridden = namesOf(
+      await fetchRawHeaders({
+        headers: {
+          'Accept-Language': 'ru-RU',
+          'X-Custom': '1',
+          'User-Agent': 'custom-agent',
+        },
+      })
+    );
+
+    assert.strictEqual(overridden[0], 'X-Custom', 'headers unknown to the profile go first');
+    assert.deepStrictEqual(
+      overridden.slice(1).map((name) => name.toLowerCase()),
+      profileOrder,
+      'overriding a profile header must not move it'
+    );
+
+    assert.ok(overridden.includes('Accept-Language'), 'the caller spelling should be kept');
+    assert.ok(overridden.includes('User-Agent'), 'the caller spelling should be kept');
+  });
+
+  test('should send the profile accept-encoding unless compression is disabled', async () => {
+    const enabled = await fetchRawHeaders();
+    const index = enabled.indexOf('accept-encoding');
+
+    assert.strictEqual(enabled[index + 1], 'gzip, deflate, br, zstd');
+    assert.strictEqual(
+      enabled[index + 2],
+      'accept-language',
+      'accept-encoding should sit right before accept-language, as in Chromium'
+    );
+
+    const disabled = await fetchRawHeaders({ compress: false });
+
+    assert.ok(
+      !disabled.some((value) => value.toLowerCase() === 'accept-encoding'),
+      'no encoding should be advertised when responses are not decoded'
+    );
+  });
+
+  test('should keep one browser identity per client in random mode', async () => {
+    const client = createClient({ browser: { mode: 'random' }, proxy: false });
+
+    try {
+      const identities = new Set<string>();
+
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const response = await client.fetch(`${getBaseUrl()}/headers/raw`);
+        const body = await response.json<{ rawHeaders: string[] }>();
+
+        identities.add(body.rawHeaders[body.rawHeaders.indexOf('user-agent') + 1]);
+      }
+
+      assert.strictEqual(
+        identities.size,
+        1,
+        'headers must come from the profile the pooled client was built with'
+      );
+    } finally {
+      client.close();
+    }
   });
 
   test('should preserve ordered header tuples and original header names', async () => {

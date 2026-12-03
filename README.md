@@ -464,6 +464,8 @@ That jar can be:
 - DB-backed
 - anything else that matches the interface
 
+The jar decides which cookies are sent; the native transport decides how they are written. Over HTTP/1.1 they go out as one `Cookie: a=1; b=2` header. Over HTTP/2 each pair is sent as its own `cookie` field, the way browsers do it. A `Cookie` header you set by hand is treated the same way.
+
 ### tiny in-memory jar
 
 ```ts
@@ -834,6 +836,14 @@ await fetch('https://example.com', {
 ```
 
 For example, this will preserve both the tuple order and the exact `x-lower` / `X-Mixed` casing you passed.
+
+While a browser profile's default headers are active, the profile also has a say in the order:
+
+- headers the profile does not define are sent first, in the order you gave them
+- headers the profile defines keep the profile's position, even when you override their value, so setting `accept-language` or `user-agent` does not move it to the front
+- with Chromium-family profiles, `cookie` is placed right before `priority`, where Chromium sends it
+
+To take over the order completely, turn the profile headers off with `disableDefaultHeaders: true` (or `browser: { headers: false }`) and pass every header yourself.
 
 ### lower-level transport tuning
 

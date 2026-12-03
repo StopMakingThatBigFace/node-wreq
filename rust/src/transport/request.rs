@@ -1,7 +1,7 @@
 use crate::store::body_store::store_body;
 use crate::transport::client::request_client;
 use crate::transport::cookies::parse_cookie_pair;
-use crate::transport::headers::build_orig_header_map;
+use crate::transport::headers::{build_orig_header_map, plan_headers};
 use crate::transport::types::{
     ConnectionGroup, MultipartBodyOptions, MultipartPartOptions, RequestBody, RequestOptions,
     Response, ResponseTlsInfo,
@@ -47,7 +47,11 @@ fn build_multipart(options: MultipartBodyOptions) -> Result<Form> {
 }
 
 pub async fn make_request(options: RequestOptions) -> Result<Response> {
-    let client = request_client(&options).await?;
+    // The headers come from the profile the client was built with, not from `options.emulation`:
+    // the random modes resolve a new profile per request while a cached client keeps its first.
+    let stored_client = request_client(&options).await?;
+    let client = stored_client.client;
+    let profile_headers = stored_client.profile_headers;
     let RequestOptions {
         client_id: _,
         client_cache_key: _,
@@ -81,7 +85,17 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         forbid_connection_reuse,
     } = options;
 
-    let orig_headers = build_orig_header_map(&orig_headers);
+    // Cookies go through a per-request provider so that wreq serializes them for the protocol the
+    // connection ends up using; see `RequestCookies`.
+    let plan = plan_headers(
+        headers,
+        &orig_headers,
+        &profile_headers,
+        !disable_default_headers,
+        compress,
+    );
+    let headers = plan.headers;
+    let orig_headers = build_orig_header_map(&plan.order);
 
     let method = if method.is_empty() { "GET" } else { &method };
     let parsed_method = Method::from_bytes(method.as_bytes())
@@ -96,8 +110,16 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         });
     }
 
+    for (name, value) in plan.profile_headers {
+        request = request.header(name, value);
+    }
+
     for (key, value) in &headers {
         request = request.header(key, value);
+    }
+
+    if let Some(cookies) = plan.cookies {
+        request = request.cookie_provider(cookies);
     }
 
     if !orig_headers.is_empty() {
@@ -131,7 +153,7 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         request = request.read_timeout(Duration::from_millis(read_timeout));
     }
     request = request.redirect(redirect::Policy::none());
-    request = request.default_headers(!disable_default_headers);
+    request = request.default_headers(plan.merge_profile_defaults);
     request = request.gzip(compress);
     request = request.brotli(compress);
     request = request.zstd(compress);
