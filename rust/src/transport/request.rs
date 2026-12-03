@@ -46,6 +46,11 @@ fn build_multipart(options: MultipartBodyOptions) -> Result<Form> {
     Ok(form)
 }
 
+fn is_plain_http(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+}
+
 pub async fn make_request(options: RequestOptions) -> Result<Response> {
     // The headers come from the profile the client was built with, not from `options.emulation`:
     // the random modes resolve a new profile per request while a cached client keeps its first.
@@ -74,8 +79,8 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         tls_session_cache_capacity: _,
         disable_default_headers,
         compress,
-        http1_only: _,
-        http2_only: _,
+        http1_only,
+        http2_only,
         local_bind: _,
         tls_identity: _,
         certificate_authority: _,
@@ -85,6 +90,12 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         forbid_connection_reuse,
     } = options;
 
+    // The protocol of an `https` request is negotiated by ALPN after the headers are fixed, so the
+    // HTTP/1.1 layout is only used where nothing else can happen: a forced HTTP/1 client, or a
+    // plain `http` URL, which wreq never upgrades to h2c unless HTTP/2 is forced (prior
+    // knowledge).
+    let http1 = http1_only || (is_plain_http(&url) && !http2_only);
+
     // Cookies go through a per-request provider so that wreq serializes them for the protocol the
     // connection ends up using; see `RequestCookies`.
     let plan = plan_headers(
@@ -93,6 +104,7 @@ pub async fn make_request(options: RequestOptions) -> Result<Response> {
         &profile_headers,
         !disable_default_headers,
         compress,
+        http1,
     );
     let headers = plan.headers;
     let orig_headers = build_orig_header_map(&plan.order);

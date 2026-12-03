@@ -32,9 +32,18 @@ export async function nativeWebSocketSendBinary(handle: number, data: Uint8Array
 export async function nativeWebSocketClose(
   handle: number,
   code?: number,
-  reason?: string
+  reason?: string,
+  closeTimeout?: number
 ): Promise<void> {
-  return getBinding().websocketClose(handle, code, reason);
+  // The binding also accepts the closing-handshake timeout as a fourth argument.
+  const close = getBinding().websocketClose as (
+    handle: number,
+    code?: number,
+    reason?: string,
+    closeTimeout?: number
+  ) => Promise<void>;
+
+  return close(handle, code, reason, closeTimeout);
 }
 
 export function nativeWebSocketTerminate(handle: number): boolean {

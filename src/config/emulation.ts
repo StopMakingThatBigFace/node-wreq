@@ -1,4 +1,5 @@
 import type { Http1Options, Http2Options, TlsOptions, WebSocketInit, WreqInit } from '../types';
+import { assertOptionalObject } from './network';
 
 type EmulationInput = Pick<WreqInit, 'tlsOptions' | 'http1Options' | 'http2Options'> &
   Pick<WebSocketInit, 'tlsOptions' | 'http1Options' | 'http2Options'>;
@@ -14,6 +15,10 @@ function hasAnyEmulationOptions(input: EmulationInput): boolean {
 }
 
 export function serializeEmulationOptions(input: EmulationInput): string | undefined {
+  assertOptionalObject(input.tlsOptions, 'tlsOptions');
+  assertOptionalObject(input.http1Options, 'http1Options');
+  assertOptionalObject(input.http2Options, 'http2Options');
+
   if (!hasAnyEmulationOptions(input)) {
     return undefined;
   }

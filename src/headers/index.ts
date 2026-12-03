@@ -96,21 +96,35 @@ export class Headers implements Iterable<HeaderTuple> {
     });
   }
 
-  /** Replaces all existing values for a header name. */
+  /**
+   * Replaces all existing values for a header name. Like the Fetch `Headers`, an existing header
+   * keeps its position (its first occurrence) so the wire order the caller chose is preserved; a
+   * new header is appended.
+   */
   set(name: string, value: unknown): void {
     const normalized = this.normalizeName(name);
     const stringValue = String(value);
+    let replaced = false;
+    const nextEntries: HeaderTuple[] = [];
 
-    this.entriesList = this.entriesList.filter(
-      ([entryName]) => entryName.trim().toLowerCase() !== normalized.key
-    );
+    for (const entry of this.entriesList) {
+      if (entry[0].trim().toLowerCase() !== normalized.key) {
+        nextEntries.push(entry);
+      } else if (!replaced) {
+        replaced = true;
+        nextEntries.push([normalized.display, stringValue]);
+      }
+    }
 
+    if (!replaced) {
+      nextEntries.push([normalized.display, stringValue]);
+    }
+
+    this.entriesList = nextEntries;
     this.store.set(normalized.key, {
       name: normalized.display,
       values: [stringValue],
     });
-
-    this.entriesList.push([normalized.display, stringValue]);
   }
 
   /** Returns the combined header value for `name`, or `null` when absent. */

@@ -93,8 +93,8 @@ pub async fn request_client(options: &RequestOptions) -> Result<StoredClient> {
     resolve_client(ClientConfig::from(options)).await
 }
 
-pub async fn websocket_client(options: &WebSocketConnectOptions) -> Result<Client> {
-    Ok(resolve_client(ClientConfig::from(options)).await?.client)
+pub async fn websocket_client(options: &WebSocketConnectOptions) -> Result<StoredClient> {
+    resolve_client(ClientConfig::from(options)).await
 }
 
 async fn resolve_client(config: ClientConfig) -> Result<StoredClient> {
@@ -118,8 +118,33 @@ async fn resolve_client(config: ClientConfig) -> Result<StoredClient> {
     })
 }
 
+/// Drops the ALPS extension from a profile's ClientHello.
+///
+/// Browsers send ALPS only for protocols they also offer in ALPN, and the Chromium profiles carry
+/// ALPS for `h2`. A connection that offers only `http/1.1` must therefore not send it.
+pub(crate) fn without_alps(emulation: &mut Emulation) -> bool {
+    match emulation.tls_options.as_mut() {
+        Some(tls)
+            if tls
+                .alps_protocols
+                .as_deref()
+                .is_some_and(|alps| !alps.is_empty()) =>
+        {
+            tls.alps_protocols = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 async fn build_client(config: ClientConfig) -> Result<Client> {
-    let mut builder = Client::builder().emulation(config.emulation);
+    let mut emulation = config.emulation;
+    // wreq narrows ALPN to the forced protocol (`http/1.1` or `h2`) but leaves the profile's ALPS
+    // untouched; with only `http/1.1` offered, an `h2` ALPS entry is a contradiction.
+    if config.http1_only {
+        without_alps(&mut emulation);
+    }
+    let mut builder = Client::builder().emulation(emulation);
 
     if config.disable_system_proxy {
         builder = builder.no_proxy();
@@ -170,7 +195,7 @@ async fn build_client(config: ClientConfig) -> Result<Client> {
         builder = builder.http2_only();
     }
 
-    builder = configure_local_bind(builder, config.local_bind);
+    builder = configure_local_bind(builder, config.local_bind)?;
 
     builder.build().context("Failed to build HTTP client")
 }
@@ -178,9 +203,9 @@ async fn build_client(config: ClientConfig) -> Result<Client> {
 fn configure_local_bind(
     mut builder: wreq::ClientBuilder,
     local_bind: Option<LocalBindOptions>,
-) -> wreq::ClientBuilder {
+) -> Result<wreq::ClientBuilder> {
     let Some(local_bind) = local_bind else {
-        return builder;
+        return Ok(builder);
     };
 
     if let Some(address) = local_bind.address {
@@ -219,9 +244,12 @@ fn configure_local_bind(
             target_os = "watchos",
         )))]
         {
+            // wreq has no device binding here; silently using the default route would defeat
+            // the point of the option.
             let _ = interface;
+            anyhow::bail!("`interface` is not supported on this platform");
         }
     }
 
-    builder
+    Ok(builder)
 }

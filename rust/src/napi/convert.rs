@@ -12,11 +12,87 @@ use neon::types::buffer::TypedArray;
 use neon::types::JsBuffer;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-fn js_value_to_timeout_ms(cx: &mut FunctionContext, value: Handle<JsValue>) -> NeonResult<u64> {
-    let value = value.downcast::<JsNumber, _>(cx).or_throw(cx)?.value(cx);
+/// `undefined` and `null` both mean "not set", matching how the JS layer forwards optional fields.
+fn get_present<'a>(
+    cx: &mut FunctionContext<'a>,
+    obj: Handle<JsObject>,
+    key: &str,
+) -> NeonResult<Option<Handle<'a, JsValue>>> {
+    let value = obj.get_opt::<JsValue, _, _>(cx, key)?;
+
+    Ok(value.filter(|value| !value.is_a::<JsNull, _>(cx)))
+}
+
+// A present value of the wrong type is an error: silently ignoring e.g. a non-string `proxy` would
+// send the request direct instead of through the proxy.
+fn get_string(
+    cx: &mut FunctionContext,
+    obj: Handle<JsObject>,
+    key: &str,
+    name: &str,
+) -> NeonResult<Option<String>> {
+    let Some(value) = get_present(cx, obj, key)? else {
+        return Ok(None);
+    };
+
+    match value.downcast::<JsString, _>(cx) {
+        Ok(value) => Ok(Some(value.value(cx))),
+        Err(_) => cx.throw_type_error(format!("{name} must be a string")),
+    }
+}
+
+fn get_bool(
+    cx: &mut FunctionContext,
+    obj: Handle<JsObject>,
+    key: &str,
+    name: &str,
+) -> NeonResult<Option<bool>> {
+    let Some(value) = get_present(cx, obj, key)? else {
+        return Ok(None);
+    };
+
+    match value.downcast::<JsBoolean, _>(cx) {
+        Ok(value) => Ok(Some(value.value(cx))),
+        Err(_) => cx.throw_type_error(format!("{name} must be a boolean")),
+    }
+}
+
+fn get_object<'a>(
+    cx: &mut FunctionContext<'a>,
+    obj: Handle<JsObject>,
+    key: &str,
+    name: &str,
+) -> NeonResult<Option<Handle<'a, JsObject>>> {
+    let Some(value) = get_present(cx, obj, key)? else {
+        return Ok(None);
+    };
+
+    match value.downcast::<JsObject, _>(cx) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => cx.throw_type_error(format!("{name} must be an object")),
+    }
+}
+
+fn js_value_to_number(
+    cx: &mut FunctionContext,
+    value: Handle<JsValue>,
+    name: &str,
+) -> NeonResult<f64> {
+    match value.downcast::<JsNumber, _>(cx) {
+        Ok(value) => Ok(value.value(cx)),
+        Err(_) => cx.throw_type_error(format!("{name} must be a number")),
+    }
+}
+
+fn js_value_to_timeout_ms(
+    cx: &mut FunctionContext,
+    value: Handle<JsValue>,
+    name: &str,
+) -> NeonResult<u64> {
+    let value = js_value_to_number(cx, value, name)?;
 
     if !value.is_finite() || value < 0.0 {
-        return cx.throw_type_error("timeout must be a finite non-negative number");
+        return cx.throw_type_error(format!("{name} must be a finite non-negative number"));
     }
 
     Ok(if value == 0.0 { 0 } else { value.ceil() as u64 })
@@ -27,7 +103,7 @@ fn js_value_to_positive_usize(
     value: Handle<JsValue>,
     name: &str,
 ) -> NeonResult<usize> {
-    let value = value.downcast::<JsNumber, _>(cx).or_throw(cx)?.value(cx);
+    let value = js_value_to_number(cx, value, name)?;
 
     if !value.is_finite() || value <= 0.0 {
         return cx.throw_type_error(format!("{name} must be a finite positive number"));
@@ -45,7 +121,7 @@ fn js_value_to_non_negative_usize(
     value: Handle<JsValue>,
     name: &str,
 ) -> NeonResult<usize> {
-    let value = value.downcast::<JsNumber, _>(cx).or_throw(cx)?.value(cx);
+    let value = js_value_to_number(cx, value, name)?;
 
     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
         return cx.throw_type_error(format!("{name} must be a finite non-negative integer"));
@@ -106,7 +182,9 @@ fn js_object_to_pool_idle_timeout(
     }
 
     Ok(Some(PoolIdleTimeout::Millis(js_value_to_timeout_ms(
-        cx, value,
+        cx,
+        value,
+        "poolIdleTimeout",
     )?)))
 }
 
@@ -128,7 +206,11 @@ fn js_object_to_connection_group(
         return Ok(Some(ConnectionGroup::Name(value)));
     }
 
-    let value = value.downcast::<JsNumber, _>(cx).or_throw(cx)?.value(cx);
+    let Ok(value) = value.downcast::<JsNumber, _>(cx) else {
+        return cx
+            .throw_type_error("connectionGroup must be a string or non-negative safe integer");
+    };
+    let value = value.value(cx);
 
     if !value.is_finite()
         || value.fract() != 0.0
@@ -147,7 +229,7 @@ fn js_value_to_non_negative_timeout_ms(
     name: &str,
 ) -> NeonResult<Option<u64>> {
     obj.get_opt(cx, name)?
-        .map(|v| js_value_to_timeout_ms(cx, v))
+        .map(|v| js_value_to_timeout_ms(cx, v, name))
         .transpose()
 }
 
@@ -155,10 +237,7 @@ fn js_object_to_local_bind_options(
     cx: &mut FunctionContext,
     obj: Handle<JsObject>,
 ) -> NeonResult<Option<LocalBindOptions>> {
-    let address = obj
-        .get_opt(cx, "localAddress")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx))
+    let address = get_string(cx, obj, "localAddress", "localAddress")?
         .map(|value| {
             value.parse::<IpAddr>().or_else(|_| {
                 cx.throw_type_error(format!("localAddress must be a valid IP address: {value}"))
@@ -166,44 +245,33 @@ fn js_object_to_local_bind_options(
         })
         .transpose()?;
 
-    let (ipv4, ipv6) = if let Some(local_addresses) = obj
-        .get_opt(cx, "localAddresses")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsObject, _>(cx).ok())
-    {
-        let ipv4 = local_addresses
-            .get_opt(cx, "ipv4")?
-            .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-            .map(|v| v.value(cx))
-            .map(|value| {
-                value.parse::<Ipv4Addr>().or_else(|_| {
-                    cx.throw_type_error(format!(
-                        "localAddresses.ipv4 must be a valid IPv4 address: {value}"
-                    ))
+    let (ipv4, ipv6) =
+        if let Some(local_addresses) = get_object(cx, obj, "localAddresses", "localAddresses")? {
+            let ipv4 = get_string(cx, local_addresses, "ipv4", "localAddresses.ipv4")?
+                .map(|value| {
+                    value.parse::<Ipv4Addr>().or_else(|_| {
+                        cx.throw_type_error(format!(
+                            "localAddresses.ipv4 must be a valid IPv4 address: {value}"
+                        ))
+                    })
                 })
-            })
-            .transpose()?;
-        let ipv6 = local_addresses
-            .get_opt(cx, "ipv6")?
-            .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-            .map(|v| v.value(cx))
-            .map(|value| {
-                value.parse::<Ipv6Addr>().or_else(|_| {
-                    cx.throw_type_error(format!(
-                        "localAddresses.ipv6 must be a valid IPv6 address: {value}"
-                    ))
+                .transpose()?;
+            let ipv6 = get_string(cx, local_addresses, "ipv6", "localAddresses.ipv6")?
+                .map(|value| {
+                    value.parse::<Ipv6Addr>().or_else(|_| {
+                        cx.throw_type_error(format!(
+                            "localAddresses.ipv6 must be a valid IPv6 address: {value}"
+                        ))
+                    })
                 })
-            })
-            .transpose()?;
+                .transpose()?;
 
-        (ipv4, ipv6)
-    } else {
-        (None, None)
-    };
+            (ipv4, ipv6)
+        } else {
+            (None, None)
+        };
 
-    let interface = obj
-        .get_opt(cx, "interface")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx))
+    let interface = get_string(cx, obj, "interface", "interface")?
         .map(|value| {
             let trimmed = value.trim().to_string();
 
@@ -239,21 +307,17 @@ fn js_object_to_tls_debug_options(
         return Ok(None);
     };
 
-    let peer_certificates = debug_obj
-        .get_opt(cx, "peerCertificates")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let peer_certificates = get_bool(
+        cx,
+        debug_obj,
+        "peerCertificates",
+        "tlsDebug.peerCertificates",
+    )?
+    .unwrap_or(false);
 
-    let keylog_from_env = debug_obj
-        .get_opt(cx, "keylogFromEnv")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
-    let keylog_path = debug_obj
-        .get_opt(cx, "keylogPath")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx));
+    let keylog_from_env =
+        get_bool(cx, debug_obj, "keylogFromEnv", "tlsDebug.keylogFromEnv")?.unwrap_or(false);
+    let keylog_path = get_string(cx, debug_obj, "keylogPath", "tlsDebug.keylogPath")?;
 
     let keylog = if let Some(path) = keylog_path {
         let path = path.trim().to_string();
@@ -278,11 +342,7 @@ fn js_object_to_tls_debug_options(
             }
             Some(value) if value.is_a::<JsObject, _>(cx) => {
                 let value = value.downcast::<JsObject, _>(cx).or_throw(cx)?;
-                let Some(path) = value
-                    .get_opt(cx, "path")?
-                    .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-                    .map(|v| v.value(cx))
-                else {
+                let Some(path) = get_string(cx, value, "path", "tlsDebug.keylog.path")? else {
                     return cx.throw_type_error("tlsDebug.keylog.path must be a non-empty string");
                 };
 
@@ -324,18 +384,14 @@ fn js_object_to_tls_danger_options(
         return Ok(None);
     };
 
-    let cert_verification = danger_obj
-        .get_opt(cx, "certVerification")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let verify_hostname = danger_obj
-        .get_opt(cx, "verifyHostname")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let sni = danger_obj
-        .get_opt(cx, "sni")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
+    let cert_verification = get_bool(
+        cx,
+        danger_obj,
+        "certVerification",
+        "tlsDanger.certVerification",
+    )?;
+    let verify_hostname = get_bool(cx, danger_obj, "verifyHostname", "tlsDanger.verifyHostname")?;
+    let sni = get_bool(cx, danger_obj, "sni", "tlsDanger.sni")?;
 
     if cert_verification.is_none() && verify_hostname.is_none() && sni.is_none() {
         return Ok(None);
@@ -388,32 +444,14 @@ fn js_object_to_emulation(
     cx: &mut FunctionContext,
     obj: Handle<JsObject>,
 ) -> NeonResult<wreq::Emulation> {
-    let browser = obj
-        .get_opt(cx, "browser")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or_else(|| "chrome_149".to_string());
-    let mode = obj
-        .get_opt(cx, "browserMode")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or_else(|| "fixed".to_string());
-    let platform = obj
-        .get_opt(cx, "browserPlatform")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let http2 = obj
-        .get_opt(cx, "browserHttp2")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let headers = obj
-        .get_opt(cx, "browserHeaders")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let emulation_json = obj
-        .get_opt(cx, "emulationJson")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx));
+    let browser =
+        get_string(cx, obj, "browser", "browser")?.unwrap_or_else(|| "chrome_149".to_string());
+    let mode =
+        get_string(cx, obj, "browserMode", "browser.mode")?.unwrap_or_else(|| "fixed".to_string());
+    let platform = get_string(cx, obj, "browserPlatform", "browser.platform")?;
+    let http2 = get_bool(cx, obj, "browserHttp2", "browser.http2")?;
+    let headers = get_bool(cx, obj, "browserHeaders", "browser.headers")?;
+    let emulation_json = get_string(cx, obj, "emulationJson", "emulationJson")?;
 
     resolve_emulation(
         parse_browser_emulation(&browser),
@@ -444,7 +482,7 @@ fn js_value_to_safe_u64(
     value: Handle<JsValue>,
     name: &str,
 ) -> NeonResult<u64> {
-    let value = value.downcast::<JsNumber, _>(cx).or_throw(cx)?.value(cx);
+    let value = js_value_to_number(cx, value, name)?;
 
     if !value.is_finite()
         || value.fract() != 0.0
@@ -568,11 +606,7 @@ pub(crate) fn js_object_to_request_options(
 
     let emulation = js_object_to_emulation(cx, obj)?;
 
-    let method = obj
-        .get_opt(cx, "method")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or_else(|| "GET".to_string());
+    let method = get_string(cx, obj, "method", "method")?.unwrap_or_else(|| "GET".to_string());
 
     let headers = obj
         .get_opt(cx, "headers")?
@@ -609,15 +643,9 @@ pub(crate) fn js_object_to_request_options(
         _ => unreachable!(),
     };
 
-    let proxy = obj
-        .get_opt(cx, "proxy")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let disable_system_proxy = obj
-        .get_opt(cx, "disableSystemProxy")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let proxy = get_string(cx, obj, "proxy", "proxy")?;
+    let disable_system_proxy =
+        get_bool(cx, obj, "disableSystemProxy", "disableSystemProxy")?.unwrap_or(false);
     let dns = js_object_to_dns_options(cx, obj)?;
     let timeout = js_value_to_non_negative_timeout_ms(cx, obj, "timeout")?;
     let read_timeout = js_value_to_non_negative_timeout_ms(cx, obj, "readTimeout")?;
@@ -653,38 +681,20 @@ pub(crate) fn js_object_to_request_options(
         None => None,
     };
 
-    let disable_default_headers = obj
-        .get_opt(cx, "disableDefaultHeaders")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let disable_default_headers =
+        get_bool(cx, obj, "disableDefaultHeaders", "disableDefaultHeaders")?.unwrap_or(false);
 
-    let compress = obj
-        .get_opt(cx, "compress")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(true);
-    let http1_only = obj
-        .get_opt(cx, "http1Only")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
-    let http2_only = obj
-        .get_opt(cx, "http2Only")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let compress = get_bool(cx, obj, "compress", "compress")?.unwrap_or(true);
+    let http1_only = get_bool(cx, obj, "http1Only", "http1Only")?.unwrap_or(false);
+    let http2_only = get_bool(cx, obj, "http2Only", "http2Only")?.unwrap_or(false);
     let local_bind = js_object_to_local_bind_options(cx, obj)?;
     let tls_identity = js_object_to_tls_identity_options(cx, obj)?;
     let certificate_authority = js_object_to_certificate_authority_options(cx, obj)?;
     let tls_debug = js_object_to_tls_debug_options(cx, obj)?;
     let tls_danger = js_object_to_tls_danger_options(cx, obj)?;
     let connection_group = js_object_to_connection_group(cx, obj)?;
-    let forbid_connection_reuse = obj
-        .get_opt(cx, "forbidConnectionReuse")?
-        .and_then(|value: Handle<JsValue>| value.downcast::<JsBoolean, _>(cx).ok())
-        .map(|value| value.value(cx))
-        .unwrap_or(false);
+    let forbid_connection_reuse =
+        get_bool(cx, obj, "forbidConnectionReuse", "forbidConnectionReuse")?.unwrap_or(false);
 
     Ok(RequestOptions {
         client_id,
@@ -742,20 +752,11 @@ pub(crate) fn js_object_to_websocket_options(
         .transpose()?
         .unwrap_or_default();
 
-    let proxy = obj
-        .get_opt(cx, "proxy")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsString, _>(cx).ok())
-        .map(|v| v.value(cx));
-    let disable_system_proxy = obj
-        .get_opt(cx, "disableSystemProxy")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let proxy = get_string(cx, obj, "proxy", "proxy")?;
+    let disable_system_proxy =
+        get_bool(cx, obj, "disableSystemProxy", "disableSystemProxy")?.unwrap_or(false);
     let dns = js_object_to_dns_options(cx, obj)?;
-    let timeout = obj
-        .get_opt(cx, "timeout")?
-        .map(|v| js_value_to_timeout_ms(cx, v))
-        .transpose()?;
+    let timeout = js_value_to_non_negative_timeout_ms(cx, obj, "timeout")?;
 
     let timeout = match timeout {
         Some(0) => None,
@@ -777,25 +778,24 @@ pub(crate) fn js_object_to_websocket_options(
         .map(|value| js_value_to_positive_usize(cx, value, "tlsSessionCacheCapacity"))
         .transpose()?;
 
-    let disable_default_headers = obj
-        .get_opt(cx, "disableDefaultHeaders")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let disable_default_headers =
+        get_bool(cx, obj, "disableDefaultHeaders", "disableDefaultHeaders")?.unwrap_or(false);
 
     let mut protocols = Vec::new();
-    if let Some(values) = obj.get_opt::<JsArray, _, _>(cx, "protocols")? {
+    if let Some(value) = get_present(cx, obj, "protocols")? {
+        let Ok(values) = value.downcast::<JsArray, _>(cx) else {
+            return cx.throw_type_error("protocols must be an array of strings");
+        };
+
         for value in values.to_vec(cx)? {
-            if let Ok(value) = value.downcast::<JsString, _>(cx) {
-                protocols.push(value.value(cx));
-            }
+            let Ok(value) = value.downcast::<JsString, _>(cx) else {
+                return cx.throw_type_error("protocols must be an array of strings");
+            };
+
+            protocols.push(value.value(cx));
         }
     }
-    let force_http2 = obj
-        .get_opt(cx, "forceHttp2")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx))
-        .unwrap_or(false);
+    let force_http2 = get_bool(cx, obj, "forceHttp2", "forceHttp2")?.unwrap_or(false);
     let http_version = obj
         .get_opt(cx, "httpVersion")?
         .map(|value: Handle<JsValue>| value.downcast::<JsString, _>(cx).or_throw(cx))
@@ -818,10 +818,7 @@ pub(crate) fn js_object_to_websocket_options(
         .get_opt(cx, "maxWriteBufferSize")?
         .map(|v| js_value_to_positive_usize(cx, v, "maxWriteBufferSize"))
         .transpose()?;
-    let accept_unmasked_frames = obj
-        .get_opt(cx, "acceptUnmaskedFrames")?
-        .and_then(|v: Handle<JsValue>| v.downcast::<JsBoolean, _>(cx).ok())
-        .map(|v| v.value(cx));
+    let accept_unmasked_frames = get_bool(cx, obj, "acceptUnmaskedFrames", "acceptUnmaskedFrames")?;
     let max_frame_size = obj
         .get_opt(cx, "maxFrameSize")?
         .map(|v| js_value_to_positive_usize(cx, v, "maxFrameSize"))
@@ -892,10 +889,7 @@ fn js_object_to_tls_identity_options(
         .map(|value| js_value_to_bytes(cx, value))
         .transpose()?
     {
-        let passphrase = identity_obj
-            .get_opt(cx, "passphrase")?
-            .and_then(|value: Handle<JsValue>| value.downcast::<JsString, _>(cx).ok())
-            .map(|value| value.value(cx));
+        let passphrase = get_string(cx, identity_obj, "passphrase", "tlsIdentity.passphrase")?;
 
         return Ok(Some(TlsIdentityOptions::Pfx {
             archive,
@@ -940,11 +934,13 @@ fn js_object_to_certificate_authority_options(
         .into_iter()
         .map(|value| js_value_to_bytes(cx, value))
         .collect::<NeonResult<Vec<_>>>()?;
-    let include_default_roots = authority_obj
-        .get_opt(cx, "includeDefaultRoots")?
-        .and_then(|value: Handle<JsValue>| value.downcast::<JsBoolean, _>(cx).ok())
-        .map(|value| value.value(cx))
-        .unwrap_or(false);
+    let include_default_roots = get_bool(
+        cx,
+        authority_obj,
+        "includeDefaultRoots",
+        "ca.includeDefaultRoots",
+    )?
+    .unwrap_or(false);
 
     Ok(Some(CertificateAuthorityOptions {
         certs,

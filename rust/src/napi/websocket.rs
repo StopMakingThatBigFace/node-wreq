@@ -12,6 +12,10 @@ use crate::transport::{make_websocket, types::WebSocketReadResult};
 use neon::prelude::*;
 use neon::types::buffer::TypedArray;
 use neon::types::JsBuffer;
+use std::time::Duration;
+
+/// Closing-handshake timeout used when JS does not pass one.
+const DEFAULT_CLOSE_TIMEOUT_MS: f64 = 5_000.0;
 
 fn websocket_connect_js(mut cx: FunctionContext) -> JsResult<JsObject> {
     let options_obj = cx.argument::<JsObject>(0)?;
@@ -22,18 +26,26 @@ fn websocket_connect_js(mut cx: FunctionContext) -> JsResult<JsObject> {
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = insert_websocket_connect(cancel_tx);
 
-    std::thread::spawn(move || {
-        let result = runtime().block_on(async move {
-            tokio::select! {
-                result = make_websocket(options) => result,
-                _ = cancel_rx => Err(anyhow::anyhow!("WebSocket connection aborted")),
-            }
-        });
+    let _connect_task = runtime().spawn(async move {
+        let result = tokio::select! {
+            result = make_websocket(options) => result,
+            _ = cancel_rx => Err(anyhow::anyhow!("WebSocket connection aborted")),
+        };
 
         remove_websocket_connect(handle);
 
         deferred.settle_with(&channel, move |mut cx| match result {
-            Ok(websocket) => websocket_to_js_object(&mut cx, websocket),
+            Ok(mut websocket) => {
+                let set_cookies = std::mem::take(&mut websocket.set_cookies);
+                let obj = websocket_to_js_object(&mut cx, websocket)?;
+                let set_cookies_value = cx.empty_array();
+                for (index, cookie) in set_cookies.into_iter().enumerate() {
+                    let cookie = cx.string(cookie);
+                    set_cookies_value.set(&mut cx, index as u32, cookie)?;
+                }
+                obj.set(&mut cx, "setCookies", set_cookies_value)?;
+                Ok(obj)
+            }
             Err(error) => throw_anyhow_error(&mut cx, error),
         });
     });
@@ -59,8 +71,8 @@ fn websocket_read_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
     let channel = cx.channel();
     let (deferred, promise) = cx.promise();
 
-    std::thread::spawn(move || {
-        let result = read_websocket_message(handle);
+    let _websocket_task = runtime().spawn(async move {
+        let result = read_websocket_message(handle).await;
 
         deferred.settle_with(&channel, move |mut cx| match result {
             Ok(WebSocketReadResult::Text(text)) => {
@@ -109,8 +121,8 @@ fn websocket_send_text_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
     let channel = cx.channel();
     let (deferred, promise) = cx.promise();
 
-    std::thread::spawn(move || {
-        let result = send_websocket_text(handle, text);
+    let _websocket_task = runtime().spawn(async move {
+        let result = send_websocket_text(handle, text).await;
 
         deferred.settle_with(&channel, move |mut cx| match result {
             Ok(()) => Ok(cx.undefined()),
@@ -129,8 +141,8 @@ fn websocket_send_binary_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
     let channel = cx.channel();
     let (deferred, promise) = cx.promise();
 
-    std::thread::spawn(move || {
-        let result = send_websocket_binary(handle, bytes);
+    let _websocket_task = runtime().spawn(async move {
+        let result = send_websocket_binary(handle, bytes).await;
 
         deferred.settle_with(&channel, move |mut cx| match result {
             Ok(()) => Ok(cx.undefined()),
@@ -151,12 +163,19 @@ fn websocket_close_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
         .argument_opt(2)
         .and_then(|value| value.downcast::<JsString, _>(&mut cx).ok())
         .map(|value| value.value(&mut cx));
+    let timeout_ms = cx
+        .argument_opt(3)
+        .and_then(|value| value.downcast::<JsNumber, _>(&mut cx).ok())
+        .map(|value| value.value(&mut cx))
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(DEFAULT_CLOSE_TIMEOUT_MS);
+    let timeout = Duration::from_millis(timeout_ms as u64);
 
     let channel = cx.channel();
     let (deferred, promise) = cx.promise();
 
-    std::thread::spawn(move || {
-        let result = close_websocket(handle, code, reason);
+    let _websocket_task = runtime().spawn(async move {
+        let result = close_websocket(handle, code, reason, timeout).await;
 
         deferred.settle_with(&channel, move |mut cx| match result {
             Ok(()) => Ok(cx.undefined()),

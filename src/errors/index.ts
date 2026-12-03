@@ -68,3 +68,35 @@ export class WebSocketError extends RequestError {
     this.name = 'WebSocketError';
   }
 }
+
+function readErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return undefined;
+  }
+
+  const code = (error as { code?: unknown }).code;
+
+  return typeof code === 'string' ? code : undefined;
+}
+
+/**
+ * @internal Wraps a failure from the native transport in the matching public error class.
+ *
+ * Classification relies only on the `code` the native layer derives from the typed error chain;
+ * the message embeds the request URL, so matching on its text would misclassify e.g. a URL that
+ * contains "timeout".
+ */
+export function toTransportError(error: unknown, message?: string): RequestError {
+  if (error instanceof RequestError) {
+    return error;
+  }
+
+  const text = message ?? (error instanceof Error ? error.message : String(error));
+  const code = readErrorCode(error);
+
+  if (code === 'ERR_TIMEOUT') {
+    return new TimeoutError(text, { cause: error });
+  }
+
+  return new RequestError(text, { cause: error, code });
+}

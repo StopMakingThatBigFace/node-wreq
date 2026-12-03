@@ -1,3 +1,4 @@
+use crate::napi::error::throw_anyhow_error;
 use crate::store::body_store::{cancel_body, forbid_body_recycle, read_body_all, read_body_chunk};
 use crate::store::runtime::runtime;
 use neon::prelude::*;
@@ -26,7 +27,7 @@ fn read_body_chunk_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
                 obj.set(&mut cx, "done", done_value)?;
                 Ok(obj)
             }
-            Err(error) => cx.throw_error(format!("{:#}", error)),
+            Err(error) => throw_anyhow_error(&mut cx, error),
         });
     });
 
@@ -48,7 +49,7 @@ fn read_body_all_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
 
         deferred.settle_with(&channel, move |mut cx| match result {
             Ok(body) => Ok(JsBuffer::from_slice(&mut cx, &body)?),
-            Err(error) => cx.throw_error(format!("{error:#}")),
+            Err(error) => throw_anyhow_error(&mut cx, error),
         });
     });
 

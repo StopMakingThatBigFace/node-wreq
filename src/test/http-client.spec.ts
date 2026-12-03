@@ -496,10 +496,15 @@ describe('http client', () => {
       })
     );
 
-    assert.strictEqual(overridden[0], 'X-Custom', 'headers unknown to the profile go first');
     assert.deepStrictEqual(
-      overridden.slice(1).map((name) => name.toLowerCase()),
-      profileOrder,
+      overridden.slice(0, 3),
+      ['Host', 'Connection', 'X-Custom'],
+      'headers unknown to the profile go right after Host and Connection'
+    );
+
+    assert.deepStrictEqual(
+      overridden.filter((name) => name !== 'X-Custom').map((name) => name.toLowerCase()),
+      profileOrder.map((name) => name.toLowerCase()),
       'overriding a profile header must not move it'
     );
 
@@ -509,12 +514,12 @@ describe('http client', () => {
 
   test('should send the profile accept-encoding unless compression is disabled', async () => {
     const enabled = await fetchRawHeaders();
-    const index = enabled.indexOf('accept-encoding');
+    const index = enabled.indexOf('Accept-Encoding');
 
     assert.strictEqual(enabled[index + 1], 'gzip, deflate, br, zstd');
     assert.strictEqual(
       enabled[index + 2],
-      'accept-language',
+      'Accept-Language',
       'accept-encoding should sit right before accept-language, as in Chromium'
     );
 

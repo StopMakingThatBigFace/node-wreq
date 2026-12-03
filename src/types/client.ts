@@ -4,9 +4,16 @@ import type { RequestInput, WreqInit } from './http';
 import type { HeadersInit, BodyInit } from './shared';
 import type { WebSocketInit } from './websocket';
 
-/** Default options applied by a reusable client instance. */
+/**
+ * Default options applied by a reusable client instance. Per-call options override them; an
+ * option passed as `undefined` counts as not passed and keeps the default.
+ */
 export interface ClientDefaults extends Omit<WreqInit, 'body' | 'method' | 'signal'> {
-  /** Default headers merged into every request. */
+  /**
+   * Default headers merged into every request. A per-call header (from `init.headers`, or from a
+   * `Request` input when `init.headers` is absent) replaces every default value of that name and
+   * is sent after the remaining defaults, in the order given.
+   */
   headers?: HeadersInit;
   /** Default lifecycle hooks merged into every request. */
   hooks?: Hooks;

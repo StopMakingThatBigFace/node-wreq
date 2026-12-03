@@ -41,11 +41,17 @@ export interface WebSocketInit {
   /** Browser fingerprint profile or automatic profile selection strategy. */
   browser?: BrowserEmulation;
   /** Explicit proxy URL, or `false` to disable proxies entirely. */
-  proxy?: string | false;
+  proxy?: string | URL | false;
   /** DNS overrides used for hostname resolution. */
   dns?: DnsOptions;
   /** Handshake timeout in milliseconds. */
   timeout?: number;
+  /**
+   * Closing-handshake timeout in milliseconds, counted from when the close frame is sent. If the peer
+   * has not answered by then the connection is dropped and `close` fires with code 1006 and
+   * `wasClean: false`. Defaults to 5000.
+   */
+  closeTimeout?: number;
   /** Socket linger duration in milliseconds; zero requests an abortive close. */
   tcpLinger?: number;
   /** Maximum idle time for pooled connections, or `false` to disable idle expiry. */
@@ -56,7 +62,7 @@ export interface WebSocketInit {
   poolMaxSize?: number;
   /** Per-origin capacity of the native TLS session cache. */
   tlsSessionCacheCapacity?: number;
-  /** Cookie jar used to populate the handshake request. */
+  /** Cookie jar used to populate the handshake request and to store cookies the handshake response sets. */
   cookieJar?: CookieJar;
   /** Disables headers normally injected by the library. */
   disableDefaultHeaders?: boolean;
@@ -192,6 +198,8 @@ export interface NativeWebSocketConnection {
   protocol: string | null;
   /** Negotiated extensions string, if any. */
   extensions: string | null;
+  /** Raw `Set-Cookie` values from the handshake response. */
+  setCookies?: string[];
 }
 
 export type NativeWebSocketReadResult =

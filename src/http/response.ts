@@ -10,7 +10,7 @@ import { Buffer } from 'node:buffer';
 import { STATUS_CODES } from 'node:http';
 import { ReadableStream } from 'node:stream/web';
 import { TextDecoder } from 'node:util';
-import { RequestError, TimeoutError } from '../errors';
+import { toTransportError } from '../errors';
 import { Headers } from '../headers';
 import {
   nativeCancelBody,
@@ -55,21 +55,6 @@ function isNativeResponse(value: unknown): value is NativeResponse {
     'headers' in value &&
     'url' in value
   );
-}
-
-function toBodyReadError(error: unknown): RequestError {
-  if (error instanceof TimeoutError || error instanceof RequestError) {
-    return error;
-  }
-
-  const message = error instanceof Error ? error.message : String(error);
-  const lowered = message.toLowerCase();
-
-  if (lowered.includes('timed out') || lowered.includes('timeout')) {
-    return new TimeoutError(message, { cause: error });
-  }
-
-  return new RequestError(message, { cause: error });
 }
 
 const bodyFinalizer = new FinalizationRegistry<number>((handle) => {
@@ -337,7 +322,7 @@ export class Response {
         } catch (error) {
           bodyFinalizer.unregister(this.#bodyFinalizerToken);
           this.#markBodyComplete();
-          throw toBodyReadError(error);
+          throw toTransportError(error);
         }
 
         if (result.chunk.length > 0) {
@@ -458,7 +443,7 @@ export class Response {
         return new Uint8Array(this.#payloadBytes);
       } catch (error) {
         nativeCancelBody(handle);
-        throw toBodyReadError(error);
+        throw toTransportError(error);
       } finally {
         this.#markBodyComplete();
       }

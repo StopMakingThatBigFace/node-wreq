@@ -129,12 +129,12 @@ describe('cookies and redirects', () => {
     );
 
     assert.deepStrictEqual(
-      names.slice(names.indexOf('accept-language'), names.indexOf('priority') + 1),
-      ['accept-language', 'Cookie', 'priority'],
-      'the Cookie header should keep its spelling and sit where Chromium puts it'
+      names.slice(names.indexOf('Accept-Language')),
+      ['Accept-Language', 'Cookie'],
+      'the Cookie header should keep its spelling and come last, where Chromium puts it on HTTP/1.1'
     );
 
-    assert.deepStrictEqual(names.slice(0, 2), ['X-Before', 'X-After']);
+    assert.deepStrictEqual(names.slice(0, 4), ['Host', 'Connection', 'X-Before', 'X-After']);
   });
 
   test('should send each cookie as its own field over HTTP/2', async () => {

@@ -190,6 +190,8 @@ pub struct WebSocketConnection {
     pub protocol: Option<String>,
     pub extensions: Option<String>,
     pub url: String,
+    /// Raw `Set-Cookie` values from the handshake response.
+    pub set_cookies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

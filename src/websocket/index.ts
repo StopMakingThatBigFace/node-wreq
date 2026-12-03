@@ -1,4 +1,10 @@
-import type { WebSocketBinaryType, WebSocketEventMap, WebSocketInit } from '../types';
+import type {
+  NativeWebSocketReadResult,
+  WebSocketBinaryType,
+  WebSocketEventMap,
+  WebSocketInit,
+} from '../types';
+import { getEventListeners } from 'node:events';
 import { serializeEmulationOptions } from '../config/emulation';
 import {
   normalizeDnsOptions,
@@ -13,8 +19,12 @@ import {
   normalizeTlsIdentity,
 } from '../config/tls';
 import { WebSocketError } from '../errors';
-import { loadCookiesIntoHeaders } from '../http/pipeline/cookies';
-import { createNativeClientCacheKey } from '../native/client-cache';
+import { loadCookiesIntoHeaders, toCookieOriginUrl } from '../http/pipeline/cookies';
+import {
+  createNativeClientCacheKey,
+  IMPLICIT_NATIVE_CLIENT_ID,
+  isRandomBrowserMode,
+} from '../native/client-cache';
 import {
   nativeWebSocketClose,
   nativeWebSocketCancelConnect,
@@ -41,6 +51,49 @@ import {
 } from './validation';
 
 const DEFAULT_TIMEOUT = 30_000;
+const DEFAULT_CLOSE_TIMEOUT = 5_000;
+
+function resolveCloseTimeout(closeTimeout: number | undefined): number {
+  if (closeTimeout === undefined) {
+    return DEFAULT_CLOSE_TIMEOUT;
+  }
+
+  if (!Number.isFinite(closeTimeout) || closeTimeout < 0) {
+    throw new TypeError('closeTimeout must be a finite non-negative number');
+  }
+
+  return Math.ceil(closeTimeout);
+}
+
+/**
+ * Native resources of one socket. Kept separate from the WebSocket object so the read loop and the
+ * finalizer can reach the handle without keeping the WebSocket itself alive.
+ */
+interface NativeSocketState {
+  handle?: number;
+}
+
+function releaseNativeSocket(native: NativeSocketState): void {
+  if (native.handle === undefined) {
+    return;
+  }
+
+  const handle = native.handle;
+
+  native.handle = undefined;
+  nativeWebSocketTerminate(handle);
+}
+
+// A socket dropped by user code without close() would otherwise keep its native task, TCP connection
+// and store entry until process exit.
+const nativeSocketFinalizer = new FinalizationRegistry<NativeSocketState>(releaseNativeSocket);
+
+// Sockets that must not be garbage collected even when user code holds no reference, mirroring the
+// WHATWG rule: while CONNECTING with open/message/error/close listeners, or OPEN/CLOSING with
+// message/error/close listeners. The read loop itself only holds a WeakRef.
+const retainedSockets = new Set<object>();
+const CONNECTING_RETAINING_EVENTS = ['open', 'message', 'error', 'close'];
+const OPEN_RETAINING_EVENTS = ['message', 'error', 'close'];
 
 function resolveNativeTimeout(
   timeout: number | undefined
@@ -111,6 +164,7 @@ type ErrorHandler = ((event: Event) => void) | null;
 const NATIVE_CLIENT_ID = Symbol('node-wreq.nativeClientId');
 
 type InternalWebSocketInit = WebSocketInit & { [NATIVE_CLIENT_ID]?: number };
+type ReadOutcome = { result: NativeWebSocketReadResult } | { error: unknown };
 type WebSocketConstructorOptions = WebSocketInit | string | string[];
 
 export { CloseEvent };
@@ -144,7 +198,8 @@ export class WebSocket extends EventTarget {
   #resolveOpened!: () => void;
   #rejectOpened!: (reason?: unknown) => void;
   #readyState = WebSocket.CONNECTING;
-  #handle?: number;
+  #native: NativeSocketState = {};
+  #closeTimeout = DEFAULT_CLOSE_TIMEOUT;
   #connectHandle?: number;
   #protocol = '';
   #binaryType: WebSocketBinaryType;
@@ -189,6 +244,8 @@ export class WebSocket extends EventTarget {
     });
 
     void this.opened.catch(() => undefined);
+
+    nativeSocketFinalizer.register(this, this.#native, this.#native);
 
     void this.#connect(init, headers, protocols, (init as InternalWebSocketInit)[NATIVE_CLIENT_ID]);
   }
@@ -279,6 +336,7 @@ export class WebSocket extends EventTarget {
   ): void;
   addEventListener(type: string, listener: unknown, options?: AddListenerOptions): void {
     super.addEventListener(type, listener as GenericEventListener, options);
+    this.#updateRetention();
   }
 
   /** Removes a listener previously registered with `addEventListener`. */
@@ -294,6 +352,7 @@ export class WebSocket extends EventTarget {
   ): void;
   removeEventListener(type: string, listener: unknown, options?: RemoveListenerOptions): void {
     super.removeEventListener(type, listener as GenericEventListener, options);
+    this.#updateRetention();
   }
 
   /** Queues a text or binary message for sending. */
@@ -306,11 +365,11 @@ export class WebSocket extends EventTarget {
 
     this.#bufferedAmount += queuedBytes;
 
-    if (this.#readyState !== WebSocket.OPEN || this.#handle === undefined) {
+    if (this.#readyState !== WebSocket.OPEN || this.#native.handle === undefined) {
       return;
     }
 
-    const handle = this.#handle;
+    const handle = this.#native.handle;
     const queuedData = snapshotSendData(data);
 
     this.#sendQueue = this.#sendQueue
@@ -326,7 +385,10 @@ export class WebSocket extends EventTarget {
         await nativeWebSocketSendBinary(handle, normalized.data);
       })
       .catch((error: unknown) => {
-        this.#handleError(error);
+        // A send that loses the race with the connection closing must not fire events after `close`.
+        if (!this.#settled) {
+          this.#handleError(error);
+        }
       })
       .finally(() => {
         this.#bufferedAmount = Math.max(0, this.#bufferedAmount - queuedBytes);
@@ -350,6 +412,7 @@ export class WebSocket extends EventTarget {
     const wasConnecting = this.#readyState === WebSocket.CONNECTING;
 
     this.#readyState = WebSocket.CLOSING;
+    this.#updateRetention();
     this.#closeRequest = {
       code,
       reason: code === undefined && normalizedReason === '' ? undefined : normalizedReason,
@@ -381,11 +444,11 @@ export class WebSocket extends EventTarget {
       return;
     }
 
-    if (this.#handle === undefined) {
+    if (this.#native.handle === undefined) {
       return;
     }
 
-    this.#enqueueClose(this.#handle);
+    this.#enqueueClose(this.#native.handle);
   }
 
   async #connect(
@@ -443,10 +506,16 @@ export class WebSocket extends EventTarget {
         ...localBind,
       };
 
-      if (clientId !== undefined) {
-        nativeOptions.clientId = clientId;
+      // Sockets opened without a client share the implicit owner's native clients, so TLS sessions
+      // are resumed across connections. A random mode keeps a fresh client (and profile) each.
+      const ownerId = clientId ?? IMPLICIT_NATIVE_CLIENT_ID;
+
+      if (ownerId !== IMPLICIT_NATIVE_CLIENT_ID || !isRandomBrowserMode(browser.browserMode)) {
+        nativeOptions.clientId = ownerId;
         nativeOptions.clientCacheKey = createNativeClientCacheKey(nativeOptions);
       }
+
+      this.#closeTimeout = resolveCloseTimeout(init.closeTimeout);
 
       const connectTask = nativeWebSocketConnect(nativeOptions);
 
@@ -455,13 +524,30 @@ export class WebSocket extends EventTarget {
 
       const connection = await connectTask.promise;
 
+      // Owned from here on, so every failure below (including the cookie jar) releases it.
+      this.#native.handle = connection.handle;
+
       if (this.#settled || this.#readyState !== WebSocket.CONNECTING) {
-        nativeWebSocketTerminate(connection.handle);
+        releaseNativeSocket(this.#native);
 
         return;
       }
 
-      this.#handle = connection.handle;
+      if (init.cookieJar && connection.setCookies && connection.setCookies.length > 0) {
+        // Same as fetch: the jar sees the handshake response's cookies before anything else happens.
+        const cookieUrl = toCookieOriginUrl(this.url);
+
+        for (const cookie of connection.setCookies) {
+          await init.cookieJar.setCookie(cookie, cookieUrl);
+        }
+
+        if (this.#settled || this.#readyState !== WebSocket.CONNECTING) {
+          releaseNativeSocket(this.#native);
+
+          return;
+        }
+      }
+
       this.#protocol = connection.protocol ?? '';
 
       if (connection.protocol && protocols.length > 0 && !protocols.includes(connection.protocol)) {
@@ -471,20 +557,19 @@ export class WebSocket extends EventTarget {
       (this as { extensions: string }).extensions = connection.extensions ?? '';
 
       this.#readyState = WebSocket.OPEN;
+      this.#updateRetention();
       this.#resolveOpen();
       this.dispatchEvent(new Event('open'));
-      void this.#pumpMessages();
+      void WebSocket.#pumpMessages(new WeakRef(this), this.#native);
     } catch (error) {
       if (this.#settled) {
+        releaseNativeSocket(this.#native);
+
         return;
       }
 
       this.#handleError(error);
-
-      if (this.#handle !== undefined) {
-        nativeWebSocketTerminate(this.#handle);
-        this.#handle = undefined;
-      }
+      releaseNativeSocket(this.#native);
 
       this.#finalizeClose({
         code: 1006,
@@ -498,37 +583,99 @@ export class WebSocket extends EventTarget {
     }
   }
 
-  async #pumpMessages(): Promise<void> {
-    while (!this.#settled && this.#handle !== undefined) {
+  // Static and fed a WeakRef: a pending native read must not be what keeps an otherwise unreachable
+  // socket alive, or the finalizer could never run. Reads are issued one at a time, so a JS side that
+  // falls behind leaves the native event queue full and the socket unread (backpressure).
+  static async #pumpMessages(
+    socketRef: WeakRef<WebSocket>,
+    native: NativeSocketState
+  ): Promise<void> {
+    while (native.handle !== undefined) {
+      let outcome: ReadOutcome;
+
       try {
-        const result = await nativeWebSocketRead(this.#handle);
-
-        if (result.type === 'close') {
-          this.#handle = undefined;
-          this.#finalizeClose(result);
-
-          return;
-        }
-
-        if (this.#readyState === WebSocket.OPEN) {
-          this.dispatchEvent(
-            new MessageEvent('message', {
-              data: toMessageEventData(result, this.#binaryType),
-              origin: new URL(this.url).origin,
-            })
-          );
-        }
+        outcome = { result: await nativeWebSocketRead(native.handle) };
       } catch (error) {
-        this.#handleError(error);
-        this.#handle = undefined;
-        this.#finalizeClose({
-          code: 1006,
-          reason: '',
-          wasClean: false,
-        });
+        outcome = { error };
+      }
 
+      if (!WebSocket.#deliverRead(socketRef, native, outcome)) {
         return;
       }
+    }
+  }
+
+  // Synchronous on purpose: the strong reference from deref() must not live in the async frame above.
+  static #deliverRead(
+    socketRef: WeakRef<WebSocket>,
+    native: NativeSocketState,
+    outcome: ReadOutcome
+  ): boolean {
+    const socket = socketRef.deref();
+
+    if (socket === undefined) {
+      releaseNativeSocket(native);
+
+      return false;
+    }
+
+    return socket.#handleRead(outcome);
+  }
+
+  #handleRead(outcome: ReadOutcome): boolean {
+    if (this.#settled) {
+      return false;
+    }
+
+    if ('error' in outcome) {
+      this.#handleError(outcome.error);
+      this.#native.handle = undefined;
+      this.#finalizeClose({
+        code: 1006,
+        reason: '',
+        wasClean: false,
+      });
+
+      return false;
+    }
+
+    const { result } = outcome;
+
+    if (result.type === 'close') {
+      this.#native.handle = undefined;
+      this.#finalizeClose(result);
+
+      return false;
+    }
+
+    if (this.#readyState === WebSocket.OPEN) {
+      this.dispatchEvent(
+        new MessageEvent('message', {
+          data: toMessageEventData(result, this.#binaryType),
+          origin: new URL(this.url).origin,
+        })
+      );
+
+      // `once` listeners may be gone now.
+      this.#updateRetention();
+    }
+
+    return true;
+  }
+
+  #updateRetention(): void {
+    let events: string[] = [];
+
+    if (this.#readyState === WebSocket.CONNECTING) {
+      events = CONNECTING_RETAINING_EVENTS;
+    } else if (this.#readyState === WebSocket.OPEN || this.#readyState === WebSocket.CLOSING) {
+      events = OPEN_RETAINING_EVENTS;
+    }
+
+    if (events.some((type) => getEventListeners(this, type).length > 0)) {
+      retainedSockets.add(this);
+    } else {
+      retainedSockets.delete(this);
     }
   }
 
@@ -589,10 +736,14 @@ export class WebSocket extends EventTarget {
     const close = this.#closeRequest ?? {};
 
     this.#sendQueue = this.#sendQueue
-      .then(() => nativeWebSocketClose(handle, close.code, close.reason))
+      .then(() => nativeWebSocketClose(handle, close.code, close.reason, this.#closeTimeout))
       .catch((error: unknown) => {
+        if (this.#settled) {
+          return;
+        }
+
         this.#handleError(error);
-        this.#handle = undefined;
+        this.#native.handle = undefined;
         this.#finalizeClose({
           code: 1006,
           reason: '',
@@ -608,10 +759,9 @@ export class WebSocket extends EventTarget {
 
     this.#settled = true;
     this.#readyState = WebSocket.CLOSED;
-
-    if (this.#handle !== undefined) {
-      this.#handle = undefined;
-    }
+    retainedSockets.delete(this);
+    nativeSocketFinalizer.unregister(this.#native);
+    releaseNativeSocket(this.#native);
 
     this.#rejectOpen(new WebSocketError('WebSocket connection closed before opening'));
 

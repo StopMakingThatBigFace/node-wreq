@@ -11,10 +11,10 @@ import type {
 import { Headers } from '../headers';
 import { mergeHooks } from '../hooks';
 import { fetchWithNativeClient } from '../http/fetch';
-import { nativeReleaseClient } from '../native';
+import { Request } from '../http/request';
+import { allocateNativeClientId, nativeReleaseClient } from '../native';
 import { websocketWithNativeClient } from '../websocket';
 
-let nextNativeClientId = 1;
 const clientFinalizer = new FinalizationRegistry<number>((clientId) => {
   try {
     nativeReleaseClient(clientId);
@@ -31,16 +31,50 @@ function mergeHeaders(...sources: Array<HeadersInit | undefined>): HeaderTuple[]
       continue;
     }
 
-    const headers = source instanceof Headers ? source : new Headers(source);
+    const tuples = (source instanceof Headers ? source : new Headers(source)).toTuples();
 
-    for (const [name, value] of headers.toTuples()) {
-      merged.set(name, value);
+    // A later source replaces every value of the names it sets, and its own tuples (duplicates
+    // included) go out in the order it gave them, after the earlier sources' remaining headers.
+    for (const [name] of tuples) {
+      merged.delete(name);
+    }
+
+    for (const [name, value] of tuples) {
+      merged.append(name, value);
     }
   }
 
   const tuples = merged.toTuples();
 
   return tuples.length > 0 ? tuples : undefined;
+}
+
+// An explicit `undefined` in per-call options means "not set", so it must not erase a default.
+function withoutUndefined<T extends object>(value: T | undefined): Partial<T> {
+  if (!value) {
+    return {};
+  }
+
+  return Object.fromEntries(
+    Object.entries(value).filter(([, entry]) => entry !== undefined)
+  ) as Partial<T>;
+}
+
+// Per the Fetch spec, `init.headers` replaces a Request's headers instead of merging with them.
+function requestHeaders(input: RequestInput, init?: WreqInit): HeadersInit | undefined {
+  if (init?.headers !== undefined) {
+    return init.headers;
+  }
+
+  if (input instanceof Request) {
+    return input.headers;
+  }
+
+  if (typeof globalThis.Request !== 'undefined' && input instanceof globalThis.Request) {
+    return Array.from(input.headers.entries());
+  }
+
+  return undefined;
 }
 
 function mergeQuery(
@@ -97,8 +131,8 @@ function mergeRetry(
   }
 
   return {
-    ...normalizedBase,
-    ...normalizedOverride,
+    ...withoutUndefined(normalizedBase),
+    ...withoutUndefined(normalizedOverride),
     methods: normalizedOverride?.methods ?? normalizedBase?.methods,
     statusCodes: normalizedOverride?.statusCodes ?? normalizedBase?.statusCodes,
     errorCodes: normalizedOverride?.errorCodes ?? normalizedBase?.errorCodes,
@@ -114,7 +148,7 @@ function mergeDefaults(base: ClientDefaults, override?: ClientDefaults): ClientD
 
   return {
     ...base,
-    ...override,
+    ...withoutUndefined(override),
     headers: mergeHeaders(base.headers, override.headers),
     query: mergeQuery(base.query, override.query),
     context: mergeContext(base.context, override.context),
@@ -125,7 +159,7 @@ function mergeDefaults(base: ClientDefaults, override?: ClientDefaults): ClientD
 
 class WreqClient implements Client {
   readonly defaults: ClientDefaults;
-  readonly #nativeClientId = nextNativeClientId++;
+  readonly #nativeClientId = allocateNativeClientId();
   readonly #finalizerToken = {};
   #closed = false;
 
@@ -146,8 +180,8 @@ class WreqClient implements Client {
 
     const merged: WreqInit = {
       ...this.defaults,
-      ...init,
-      headers: mergeHeaders(this.defaults.headers, init?.headers),
+      ...withoutUndefined(init),
+      headers: mergeHeaders(this.defaults.headers, requestHeaders(input, init)),
       query: mergeQuery(this.defaults.query, init?.query),
       context: mergeContext(this.defaults.context, init?.context),
       hooks: mergeHooks(this.defaults.hooks, init?.hooks),
@@ -162,7 +196,7 @@ class WreqClient implements Client {
 
     const merged: WebSocketInit = {
       ...this.defaults,
-      ...init,
+      ...withoutUndefined(init),
       headers: mergeHeaders(this.defaults.headers, init?.headers),
       query: mergeQuery(this.defaults.query, init?.query),
     };

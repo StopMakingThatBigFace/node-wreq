@@ -1,3 +1,10 @@
+export {
+  allocateNativeClientId,
+  createNativeClientCacheKey,
+  IMPLICIT_NATIVE_CLIENT_ID,
+  isRandomBrowserMode,
+} from './client-cache';
+
 export { normalizeMethod } from './methods';
 export { getProfiles, normalizeBrowserEmulation, validateBrowserProfile } from './profiles';
 export {
