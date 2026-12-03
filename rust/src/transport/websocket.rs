@@ -21,7 +21,34 @@ fn abnormal_close() -> WebSocketReadResult {
         code: 1006,
         reason: String::new(),
         was_clean: false,
+        failure: None,
     }
+}
+
+/// Describes the protocol violation that made the read fail, if that is what happened.
+///
+/// The WebSocket standard has the client fire `error` before `close` only when it had to fail
+/// the connection itself (a malformed frame, invalid UTF-8, an oversized message). A connection
+/// that is reset or simply ends is an abnormal closure without an error, as in Chromium.
+fn protocol_failure(error: &wreq::Error) -> Option<String> {
+    use std::error::Error as _;
+    use tungstenite::error::{Error, ProtocolError};
+
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        if let Some(error) = cause.downcast_ref::<Error>() {
+            return match error {
+                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => None,
+                Error::Protocol(_) | Error::Utf8(_) | Error::Capacity(_) => Some(error.to_string()),
+                _ => None,
+            };
+        }
+
+        source = cause.source();
+    }
+
+    None
 }
 
 async fn recv_message(
@@ -186,10 +213,20 @@ async fn run_websocket_task(
                             code,
                             reason,
                             was_clean: true,
+                            failure: None,
                         });
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                    Some(Err(_)) | None => {
+                    Some(Err(error)) => {
+                        websocket = None;
+                        terminal = Some(WebSocketReadResult::Close {
+                            code: 1006,
+                            reason: String::new(),
+                            was_clean: false,
+                            failure: protocol_failure(&error),
+                        });
+                    }
+                    None => {
                         websocket = None;
                         terminal = Some(abnormal_close());
                     }

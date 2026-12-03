@@ -1076,6 +1076,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tungstenite",
  "url",
  "webpki-root-certs",
  "wreq",

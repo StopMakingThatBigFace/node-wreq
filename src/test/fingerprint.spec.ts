@@ -226,4 +226,17 @@ describe('fingerprint', () => {
     assert.deepStrictEqual(http2Only, { alpn: ['h2'], alps: true });
     assert.deepStrictEqual(webSocket, { alpn: ['http/1.1'], alps: false });
   });
+
+  test('treats browser.http2: false like a browser with HTTP/2 switched off', async () => {
+    const http2Disabled = await captureClientHello((host) =>
+      fetch(`https://${host}`, { retry: 0, browser: { http2: false } })
+    );
+
+    assert.deepStrictEqual(http2Disabled, { alpn: ['http/1.1'], alps: false });
+
+    await assert.rejects(
+      fetch(`https://${capture.getHost()}/`, { browser: { http2: false }, http2Only: true }),
+      /browser\.http2: false conflicts with http2Only/
+    );
+  });
 });

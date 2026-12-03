@@ -50,8 +50,9 @@ import {
   validateCloseReason,
 } from './validation';
 
-const DEFAULT_TIMEOUT = 30_000;
-const DEFAULT_CLOSE_TIMEOUT = 5_000;
+// Chromium's limits: 240 s for the opening handshake, 60 s for the closing one.
+const DEFAULT_TIMEOUT = 240_000;
+const DEFAULT_CLOSE_TIMEOUT = 60_000;
 
 function resolveCloseTimeout(closeTimeout: number | undefined): number {
   if (closeTimeout === undefined) {
@@ -474,6 +475,10 @@ export class WebSocket extends EventTarget {
         throw new TypeError("forceHttp2 conflicts with httpVersion: '1.1'");
       }
 
+      if (browser.browserHttp2 === false && (init.forceHttp2 || init.httpVersion === '2')) {
+        throw new TypeError('browser.http2: false conflicts with an HTTP/2 WebSocket');
+      }
+
       const nativeOptions: import('../types').NativeWebSocketConnectOptions = {
         url: this.url,
         headers: headers.toTuples(),
@@ -628,6 +633,7 @@ export class WebSocket extends EventTarget {
     }
 
     if ('error' in outcome) {
+      this.#readyState = WebSocket.CLOSED;
       this.#handleError(outcome.error);
       this.#native.handle = undefined;
       this.#finalizeClose({
@@ -643,6 +649,14 @@ export class WebSocket extends EventTarget {
 
     if (result.type === 'close') {
       this.#native.handle = undefined;
+
+      // The standard fires `error` before `close` when the connection had to be failed (a
+      // protocol violation), but not when it merely went away.
+      if (result.failure !== undefined) {
+        this.#readyState = WebSocket.CLOSED;
+        this.#handleError(new WebSocketError(`WebSocket protocol error: ${result.failure}`));
+      }
+
       this.#finalizeClose(result);
 
       return false;

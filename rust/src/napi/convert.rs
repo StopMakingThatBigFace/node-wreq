@@ -665,11 +665,9 @@ pub(crate) fn js_object_to_request_options(
         .map(|value| js_value_to_positive_usize(cx, value, "tlsSessionCacheCapacity"))
         .transpose()?;
 
-    let timeout = match timeout {
-        Some(0) => None,
-        Some(timeout) => Some(timeout),
-        None => Some(30000),
-    };
+    // No default: like a browser (and the Fetch standard), a request has no total time limit
+    // unless the caller sets one.
+    let timeout = timeout.filter(|timeout| *timeout != 0);
     let read_timeout = match read_timeout {
         Some(0) => None,
         Some(timeout) => Some(timeout),
@@ -758,11 +756,8 @@ pub(crate) fn js_object_to_websocket_options(
     let dns = js_object_to_dns_options(cx, obj)?;
     let timeout = js_value_to_non_negative_timeout_ms(cx, obj, "timeout")?;
 
-    let timeout = match timeout {
-        Some(0) => None,
-        Some(timeout) => Some(timeout),
-        None => Some(30000),
-    };
+    // The JS layer always passes the handshake timeout (its default mirrors Chromium's).
+    let timeout = timeout.filter(|timeout| *timeout != 0);
     let tcp_linger = js_value_to_non_negative_timeout_ms(cx, obj, "tcpLinger")?;
     let pool_idle_timeout = js_object_to_pool_idle_timeout(cx, obj)?;
     let pool_max_idle_per_host = obj

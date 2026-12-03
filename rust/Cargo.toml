@@ -13,6 +13,8 @@ wreq = { version = "0.16.5", default-features = false, features = ["tokio-rt", "
 wreq-util = { version = "0.2.1", features = ["emulation-serde", "emulation-compression"] }
 # Already part of wreq's tree; needed to recognise "connection closed before message completed".
 wreq-proto = { version = "0.2.6", default-features = false }
+# The version wreq uses, to recognise WebSocket protocol failures by type.
+tungstenite = { version = "0.29", default-features = false }
 http-body-util = "0.1"
 
 # Neon for Node.js bindings

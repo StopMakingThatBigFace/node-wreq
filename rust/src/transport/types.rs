@@ -202,5 +202,8 @@ pub enum WebSocketReadResult {
         code: u16,
         reason: String,
         was_clean: bool,
+        /// Set when this end had to fail the connection (a protocol violation by the peer), as
+        /// opposed to the connection merely going away.
+        failure: Option<String>,
     },
 }

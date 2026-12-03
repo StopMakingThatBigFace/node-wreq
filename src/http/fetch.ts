@@ -29,7 +29,6 @@ import {
   DEFAULT_REDIRECT_REFERRER_POLICY,
   finalizeResponse,
   isRedirectResponse,
-  redirectVisitKey,
   resolveRedirectLocation,
   rewriteRedirectMethod,
   stripRedirectSensitiveHeaders,
@@ -90,7 +89,6 @@ export async function fetchWithNativeClient(
   const redirectChain: RedirectEntry[] = [];
   // The caller's own Cookie value; jar cookies are merged into it afresh on every attempt.
   let manualCookie = options.cookieJar ? readManualCookie(request.headers) : undefined;
-  const visitedRedirectRequests = new Set<string>();
   let referrerPolicy = DEFAULT_REDIRECT_REFERRER_POLICY;
   let attempt = 1;
   let pendingRetryDelay: RetryDecisionContext | undefined;
@@ -116,7 +114,6 @@ export async function fetchWithNativeClient(
       throwIfAborted(options.signal);
 
       await loadCookiesIntoRequest(options.cookieJar, request, manualCookie);
-      visitedRedirectRequests.add(redirectVisitKey(request));
 
       const shortCircuit = await runBeforeRequestHooks(options.hooks, {
         request,
@@ -249,19 +246,6 @@ export async function fetchWithNativeClient(
           // Whatever Cookie value the hop carries now (possibly set by a beforeRedirect hook) is
           // the manual part from here on.
           manualCookie = readManualCookie(nextRequest.headers);
-
-          await loadCookiesIntoRequest(options.cookieJar, nextRequest, manualCookie);
-        }
-
-        if (visitedRedirectRequests.has(redirectVisitKey(nextRequest))) {
-          decidedError = new RequestError(`Redirect loop detected for ${nextRequest.url}`, {
-            code: 'ERR_REDIRECT_LOOP',
-            request,
-            response,
-            attempt,
-          });
-
-          throw decidedError;
         }
 
         await cancelResponseBody(response);

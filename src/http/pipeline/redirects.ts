@@ -246,12 +246,3 @@ export function toRedirectEntry(
     method: normalizeMethod(nextMethod),
   };
 }
-
-/**
- * Identifies what a hop actually sends. Revisiting a URL is a legitimate pattern ("set a cookie
- * and redirect back"), so a redirect is only treated as a loop when a previous hop sent exactly
- * the same method, URL and headers (cookies included): then nothing can change on the next round.
- */
-export function redirectVisitKey(request: { method: string; url: string; headers: Headers }) {
-  return JSON.stringify([normalizeMethod(request.method), request.url, request.headers.toTuples()]);
-}

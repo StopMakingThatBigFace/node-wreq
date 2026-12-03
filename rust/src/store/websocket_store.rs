@@ -230,6 +230,7 @@ mod tests {
                     code: 1000,
                     reason: String::new(),
                     was_clean: true,
+                    failure: None,
                 })
                 .await
                 .expect("queue close event");

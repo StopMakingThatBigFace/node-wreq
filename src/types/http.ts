@@ -134,10 +134,10 @@ export interface WreqInit extends Omit<
   /** DNS overrides used for hostname resolution. */
   dns?: DnsOptions;
   /**
-   * Total request timeout in milliseconds, **30000 (30 s) by default**; `0` disables it. It runs
-   * from the start of the request until the response body has been read completely, so it also
-   * bounds streaming responses, SSE and large downloads: reading the body fails once it expires.
-   * Pass `timeout: 0` (optionally with `readTimeout` as an idle limit) for long-lived streams.
+   * Total request timeout in milliseconds. Off by default, as in browsers and the Fetch standard
+   * (`0` also means off). It runs from the start of the request until the response body has been
+   * read completely, so it also bounds streaming responses, SSE and large downloads: reading the
+   * body fails once it expires. Use `readTimeout` as an idle limit for long-lived streams.
    * It covers one attempt; each retry and each redirect hop gets a fresh budget.
    */
   timeout?: number;
@@ -161,8 +161,8 @@ export interface WreqInit extends Omit<
   redirect?: RedirectMode;
   /**
    * Maximum number of redirects followed automatically (default 20); exceeding it rejects with
-   * `ERR_TOO_MANY_REDIRECTS`. Redirecting back to an earlier URL is allowed when something changed
-   * (e.g. a new cookie); an exact repeat of an earlier hop rejects with `ERR_REDIRECT_LOOP`.
+   * `ERR_TOO_MANY_REDIRECTS`. As in browsers there is no loop detection: a redirect may revisit a
+   * URL, and an endless loop ends at this limit.
    */
   maxRedirects?: number;
   /**
@@ -273,11 +273,11 @@ export interface WreqResponseMeta {
   /** TLS peer certificate information when requested. */
   readonly tls?: TlsPeerInfo;
   /**
-   * Converts a clone of the response body into a Node.js readable stream.
+   * Converts the response body into a Node.js readable stream.
    *
-   * The response itself stays readable, so every chunk the stream yields is also kept in memory for
-   * the response until its body is read or cancelled. For large downloads use
-   * `Readable.fromWeb(response.body)` instead, which streams without buffering.
+   * This reads the body itself, exactly like `Readable.fromWeb(response.body)`: the body can be
+   * consumed once, so `text()`, `json()` and friends reject afterwards. Call `response.clone()`
+   * first if you need both.
    */
   readable(): import('node:stream').Readable;
   /** Prevents this response's connection from returning to the native pool. */

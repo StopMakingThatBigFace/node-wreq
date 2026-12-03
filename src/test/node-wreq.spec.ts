@@ -8,6 +8,7 @@ import './mtls.spec';
 import './package-exports.spec';
 import './pipeline.spec';
 import './response.spec';
+import './standards.spec';
 import './transport-features.spec';
 import './websocket-lifecycle.spec';
 import './websocket.spec';

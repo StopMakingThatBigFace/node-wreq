@@ -174,6 +174,14 @@ export async function buildNativeRequest(
     throw new TypeError('http1Only and http2Only cannot both be true');
   }
 
+  // A browser with HTTP/2 switched off does not offer `h2` at all; offering it and then speaking
+  // HTTP/2 with non-browser settings would be a fingerprint no browser has.
+  const http2Disabled = browser.browserHttp2 === false;
+
+  if (http2Disabled && options.http2Only) {
+    throw new TypeError('browser.http2: false conflicts with http2Only');
+  }
+
   const multipartUpload = request._prepareMultipartUpload();
   const bodyStreamUpload = multipartUpload ? undefined : request._prepareBodyStreamUpload();
 
@@ -206,7 +214,7 @@ export async function buildNativeRequest(
       tlsSessionCacheCapacity: options.tlsSessionCacheCapacity,
       disableDefaultHeaders: options.disableDefaultHeaders,
       compress: options.compress,
-      http1Only: options.http1Only,
+      http1Only: http2Disabled ? true : options.http1Only,
       http2Only: options.http2Only,
       ...localBind,
       tlsIdentity,

@@ -17,7 +17,10 @@ export interface BrowserEmulationOptions {
   profile?: BrowserProfile;
   /** Platform identity. Only valid when `mode` is `fixed` or omitted. */
   platform?: BrowserPlatform;
-  /** Applies the profile's HTTP/2 fingerprint settings. */
+  /**
+   * Whether the browser speaks HTTP/2. `false` behaves like that browser with HTTP/2 switched off:
+   * HTTP/1.1 only, with `h2` not offered in the TLS handshake.
+   */
   http2?: boolean;
   /** Applies the profile's default headers and header ordering. */
   headers?: boolean;

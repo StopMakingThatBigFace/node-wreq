@@ -430,7 +430,7 @@ describe('cookies and redirects', () => {
     );
   });
 
-  test('should reject redirect loops', async () => {
+  test('should end redirect loops at the redirect limit', async () => {
     await assert.rejects(
       async () => {
         await fetch(`${getBaseUrl()}/redirect/loop-a`);
@@ -438,7 +438,7 @@ describe('cookies and redirects', () => {
       (error: unknown) =>
         error instanceof Error &&
         'code' in (error as object) &&
-        (error as { code?: unknown }).code === 'ERR_REDIRECT_LOOP'
+        (error as { code?: unknown }).code === 'ERR_TOO_MANY_REDIRECTS'
     );
   });
 });

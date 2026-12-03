@@ -213,15 +213,9 @@ const readable = response.wreq.readable();
 readable.pipe(process.stdout);
 ```
 
-`readable()` streams a clone, so the response keeps its own copy of the body: every chunk read from
-the stream stays buffered until `response.body` is read or cancelled. For large downloads convert
-the body directly, which does not buffer:
-
-```ts
-import { Readable } from 'node:stream';
-
-Readable.fromWeb(response.body!).pipe(process.stdout);
-```
+`readable()` consumes the body, the same as reading `response.body`: a body can be read once, so
+`text()`, `json()` and the other readers reject afterwards. Call `response.clone()` first if you
+need the body twice (the clone buffers what the other copy has not read yet).
 
 ## 🧩 <a id="client"></a>client   ·   [↑](#contents)
 
@@ -359,12 +353,10 @@ await fetch('https://example.com', {
 });
 ```
 
-Set `browser.http2` to `false` when you want the selected TLS/profile identity without its
-HTTP/2 fingerprint settings. The TLS handshake still offers `h2`, so a server that supports it
-gets HTTP/2 with generic (non-browser) settings; add `http1Only: true` to stay on HTTP/1.1.
-With `http1Only`, ALPN offers only `http/1.1` and the profile's ALPS extension is dropped, as a
-browser does. With `http2Only`, ALPN offers only `h2`; no browser narrows its ALPN list like that,
-so both options are visible in the TLS fingerprint. Set `browser.headers` to `false` to omit the profile's default
+Set `browser.http2` to `false` to behave like that browser with HTTP/2 switched off: the request
+stays on HTTP/1.1, ALPN offers only `http/1.1` and the profile's ALPS extension is dropped
+(`http1Only: true` does the same). With `http2Only`, ALPN offers only `h2`; no browser narrows its
+ALPN list like that, so it is visible in the TLS fingerprint. Set `browser.headers` to `false` to omit the profile's default
 headers and header ordering; the top-level `disableDefaultHeaders` option remains a convenient
 request-wide equivalent for the latter.
 
@@ -607,7 +599,7 @@ Useful redirect facts:
 - `303` rewrites to `GET` unless current method is `HEAD`
 - `307` / `308` preserve method and body
 - at most `maxRedirects` hops are followed (default `20`), then the request rejects with `ERR_TOO_MANY_REDIRECTS`
-- going back to a URL you already visited is fine when something changed, e.g. "set a cookie and redirect back"; a hop that repeats an earlier one exactly (same method, URL and headers, cookies included) rejects with `ERR_REDIRECT_LOOP`, because nothing can change on the next round
+- there is no loop detection, as in browsers and the Fetch standard: a redirect may go back to a URL it already visited (e.g. "set a cookie and redirect back"), and an endless loop ends at the `maxRedirects` limit
 - `authorization`, `cookie` and `proxy-authorization` are removed on cross-origin hops (a `cookieJar` still supplies its own cookies for the new URL)
 
 ### simple retries
@@ -818,7 +810,7 @@ const socket = await client.websocket('wss://example.com/ws');
 Notes:
 
 - cookies from `cookieJar` are sent during handshake, and `Set-Cookie` headers on the handshake response are stored back into it before `open` fires
-- `close()` waits `closeTimeout` ms (default `5000`) for the server's close frame; after that the connection is dropped and `close` fires with code `1006` and `wasClean: false`
+- the opening handshake fails after `timeout` ms (default `240000`), and `close()` waits `closeTimeout` ms (default `60000`, both as in Chromium) for the server's close frame; after that the connection is dropped and `close` fires with code `1006` and `wasClean: false`
 - received messages are buffered natively only up to a small bound; if your code stops the event loop, the socket stops being read instead of growing memory
 - a socket you stop referencing is closed once it is garbage collected, unless it still has `message`, `error` or `close` listeners (as in browsers); call `close()` when you are done
 - duplicate subprotocols are rejected
@@ -852,17 +844,18 @@ const response = await fetch('https://httpbin.org/anything', {
 
 Timeouts:
 
-- `timeout` is the total budget for one attempt, **30 seconds by default**. It runs from the start
-  of the request until the response body has been read completely, so it also cuts off slow
-  downloads, streamed bodies and SSE / long-polling responses: reading the body fails once it
-  expires. Each retry and each redirect hop starts a fresh budget
-- `timeout: 0` turns it off; for long-lived streams combine it with `readTimeout` (the longest the
-  response may stay idle between chunks) so a dead connection still fails
-- `connectTimeout` limits connection setup; `readTimeout` and `connectTimeout` are off unless set
+- there is no time limit by default, as in browsers and the Fetch standard: a request waits as
+  long as the connection stays alive. Pass `signal: AbortSignal.timeout(ms)` or `timeout`
+- `timeout` is the total budget for one attempt. It runs from the start of the request until the
+  response body has been read completely, so it also cuts off slow downloads, streamed bodies and
+  SSE / long-polling responses: reading the body fails once it expires. Each retry and each
+  redirect hop starts a fresh budget
+- `readTimeout` is the longest the response may stay idle between chunks, which suits long-lived
+  streams; `connectTimeout` limits connection setup. Both are off unless set
 
 ```ts
 const events = await fetch('https://example.com/events', {
-  timeout: 0,
+  connectTimeout: 10_000,
   readTimeout: 60_000,
 });
 ```

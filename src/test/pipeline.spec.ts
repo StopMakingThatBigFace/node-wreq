@@ -251,7 +251,7 @@ describe('request pipeline', () => {
     });
   });
 
-  describe('redirect loop detection', () => {
+  describe('redirect loops', () => {
     test('follows a redirect back to the same URL once a cookie was set', async () => {
       const cookieJar = memoryJar();
       const response = await fetch(`${server.base()}/dance`, { cookieJar });
@@ -264,8 +264,8 @@ describe('request pipeline', () => {
       );
     });
 
-    test('still rejects a loop where nothing changes between visits', async () => {
-      await assert.rejects(fetch(`${server.base()}/dance`), { code: 'ERR_REDIRECT_LOOP' });
+    test('ends a loop where nothing changes at the redirect limit, like a browser', async () => {
+      await assert.rejects(fetch(`${server.base()}/dance`), { code: 'ERR_TOO_MANY_REDIRECTS' });
     });
 
     test('keeps maxRedirects enforced', async () => {

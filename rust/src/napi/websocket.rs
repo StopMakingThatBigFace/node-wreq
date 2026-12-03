@@ -15,7 +15,7 @@ use neon::types::JsBuffer;
 use std::time::Duration;
 
 /// Closing-handshake timeout used when JS does not pass one.
-const DEFAULT_CLOSE_TIMEOUT_MS: f64 = 5_000.0;
+const DEFAULT_CLOSE_TIMEOUT_MS: f64 = 60_000.0;
 
 fn websocket_connect_js(mut cx: FunctionContext) -> JsResult<JsObject> {
     let options_obj = cx.argument::<JsObject>(0)?;
@@ -95,6 +95,7 @@ fn websocket_read_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
                 code,
                 reason,
                 was_clean,
+                failure,
             }) => {
                 let obj = cx.empty_object();
                 let type_value = cx.string("close");
@@ -105,6 +106,10 @@ fn websocket_read_js(mut cx: FunctionContext) -> JsResult<JsPromise> {
                 obj.set(&mut cx, "code", code_value)?;
                 obj.set(&mut cx, "reason", reason_value)?;
                 obj.set(&mut cx, "wasClean", was_clean_value)?;
+                if let Some(failure) = failure {
+                    let failure_value = cx.string(failure);
+                    obj.set(&mut cx, "failure", failure_value)?;
+                }
                 Ok(obj)
             }
             Err(error) => cx.throw_error(format!("{:#}", error)),

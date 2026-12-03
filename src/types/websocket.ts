@@ -44,12 +44,12 @@ export interface WebSocketInit {
   proxy?: string | URL | false;
   /** DNS overrides used for hostname resolution. */
   dns?: DnsOptions;
-  /** Handshake timeout in milliseconds. */
+  /** Handshake timeout in milliseconds. Defaults to 240000, as in Chromium; `0` disables it. */
   timeout?: number;
   /**
    * Closing-handshake timeout in milliseconds, counted from when the close frame is sent. If the peer
    * has not answered by then the connection is dropped and `close` fires with code 1006 and
-   * `wasClean: false`. Defaults to 5000.
+   * `wasClean: false`. Defaults to 60000, as in Chromium.
    */
   closeTimeout?: number;
   /** Socket linger duration in milliseconds; zero requests an abortive close. */
@@ -224,4 +224,6 @@ export type NativeWebSocketReadResult =
       reason: string;
       /** Whether the close handshake completed cleanly. */
       wasClean: boolean;
+      /** Protocol violation that made the native layer fail the connection, when that happened. */
+      failure?: string;
     };
