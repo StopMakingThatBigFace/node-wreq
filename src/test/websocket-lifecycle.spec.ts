@@ -339,7 +339,15 @@ describe('websocket lifecycle', () => {
     assert.deepStrictEqual(events, ['open', 'close']);
   });
 
-  test('should stop reading the socket while JS is not consuming messages', async () => {
+  test('should stop reading the socket while JS is not consuming messages', async (t) => {
+    if (process.platform === 'win32') {
+      // The server sees backpressure only once its own kernel stops accepting data. Windows
+      // loopback keeps accepting the whole flood, so this measurement cannot work there.
+      t.skip('loopback send buffers on Windows hide the backpressure from the server');
+
+      return;
+    }
+
     const counter = new SharedArrayBuffer(4);
     const messageCount = 800;
     const worker = new Worker(BACKPRESSURE_WORKER, {
