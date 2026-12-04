@@ -1,0 +1,5 @@
+# Lockfiles and generated code: collapsed in GitHub diffs, left out of language stats.
+# `-diff` also keeps lockfiles out of local `git diff` / `--stat`; use `git diff --text` to read them.
+package-lock.json                linguist-generated=true -diff
+rust/Cargo.lock                  linguist-generated=true -diff
+src/config/generated/**          linguist-generated=true
