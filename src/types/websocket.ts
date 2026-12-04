@@ -1,3 +1,4 @@
+import type { CloseEvent } from '../websocket/close-event';
 import type {
   BrowserEmulation,
   BrowserProfile,
@@ -17,6 +18,18 @@ import type {
 /** Binary payload representation used by incoming WebSocket messages. */
 export type WebSocketBinaryType = 'blob' | 'arraybuffer';
 
+/** Events dispatched by a WebSocket, keyed by event type. */
+export interface WebSocketEventMap {
+  /** Dispatched once the opening handshake completes. */
+  open: Event;
+  /** Dispatched for every received text or binary message. */
+  message: MessageEvent;
+  /** Dispatched once the connection is closed. */
+  close: CloseEvent;
+  /** Dispatched when the connection fails. */
+  error: Event;
+}
+
 /** Options accepted by the WebSocket constructor and helper. */
 export interface WebSocketInit {
   /** Request headers sent during the WebSocket handshake. */
@@ -28,11 +41,17 @@ export interface WebSocketInit {
   /** Browser fingerprint profile or automatic profile selection strategy. */
   browser?: BrowserEmulation;
   /** Explicit proxy URL, or `false` to disable proxies entirely. */
-  proxy?: string | false;
+  proxy?: string | URL | false;
   /** DNS overrides used for hostname resolution. */
   dns?: DnsOptions;
-  /** Handshake timeout in milliseconds. */
+  /** Handshake timeout in milliseconds. Defaults to 240000, as in Chromium; `0` disables it. */
   timeout?: number;
+  /**
+   * Closing-handshake timeout in milliseconds, counted from when the close frame is sent. If the peer
+   * has not answered by then the connection is dropped and `close` fires with code 1006 and
+   * `wasClean: false`. Defaults to 60000, as in Chromium.
+   */
+  closeTimeout?: number;
   /** Socket linger duration in milliseconds; zero requests an abortive close. */
   tcpLinger?: number;
   /** Maximum idle time for pooled connections, or `false` to disable idle expiry. */
@@ -43,7 +62,7 @@ export interface WebSocketInit {
   poolMaxSize?: number;
   /** Per-origin capacity of the native TLS session cache. */
   tlsSessionCacheCapacity?: number;
-  /** Cookie jar used to populate the handshake request. */
+  /** Cookie jar used to populate the handshake request and to store cookies the handshake response sets. */
   cookieJar?: CookieJar;
   /** Disables headers normally injected by the library. */
   disableDefaultHeaders?: boolean;
@@ -179,6 +198,8 @@ export interface NativeWebSocketConnection {
   protocol: string | null;
   /** Negotiated extensions string, if any. */
   extensions: string | null;
+  /** Raw `Set-Cookie` values from the handshake response. */
+  setCookies?: string[];
 }
 
 export type NativeWebSocketReadResult =
@@ -203,4 +224,6 @@ export type NativeWebSocketReadResult =
       reason: string;
       /** Whether the close handshake completed cleanly. */
       wasClean: boolean;
+      /** Protocol violation that made the native layer fail the connection, when that happened. */
+      failure?: string;
     };

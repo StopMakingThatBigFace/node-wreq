@@ -1,8 +1,7 @@
 import type { NativeRequestOptions, RequestStats, WreqInit } from '../../types';
-import { AbortError, RequestError, TimeoutError } from '../../errors';
+import { AbortError, toTransportError } from '../../errors';
 import { nativeRequest } from '../../native/index';
 import { Response } from '../response';
-import { inferErrorCode } from './errors';
 
 export async function reportStats(
   callback: WreqInit['onStats'] | undefined,
@@ -25,17 +24,7 @@ export async function dispatchNativeRequest(
       throw error;
     }
 
-    const message = String(error);
-    const lowered = message.toLowerCase();
-
-    if (lowered.includes('timed out') || lowered.includes('timeout')) {
-      throw new TimeoutError(message, { cause: error });
-    }
-
-    throw new RequestError(message, {
-      cause: error,
-      code: inferErrorCode(error),
-    });
+    throw toTransportError(error, String(error));
   });
 
   const responseStart = Date.now();

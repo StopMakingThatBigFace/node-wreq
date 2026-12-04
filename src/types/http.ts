@@ -43,15 +43,26 @@ export interface RetryDecisionContext {
 export interface RetryOptions {
   /** Maximum number of additional retry attempts. */
   limit?: number;
-  /** HTTP methods eligible for automatic retry. */
+  /** HTTP methods eligible for automatic retry (compared case-insensitively). Default `GET`, `HEAD`. */
   methods?: HttpMethod[];
   /** HTTP status codes eligible for automatic retry. */
   statusCodes?: number[];
-  /** Error codes eligible for automatic retry. */
+  /**
+   * Error codes eligible for automatic retry. Aborts (`ERR_ABORTED`, including
+   * `AbortSignal.timeout()`) are never retried, even when listed here.
+   */
   errorCodes?: string[];
-  /** Delay strategy returning milliseconds before the next retry. */
+  /**
+   * Delay strategy returning milliseconds before the next retry. Without it retries happen
+   * immediately; `Retry-After` is not applied automatically (read it from `ctx.response`).
+   * Aborting the request's signal during the delay rejects right away.
+   */
   backoff?: (ctx: RetryDecisionContext) => number | Promise<number>;
-  /** Predicate deciding whether the request should be retried. */
+  /**
+   * Extra veto, called once per failed attempt and only after the built-in checks passed (attempts
+   * left, method, status/error code, replayable body). It can turn a retry down but cannot retry a
+   * failure the built-in checks rejected; widen `statusCodes` / `errorCodes` / `methods` for that.
+   */
   shouldRetry?: (ctx: RetryDecisionContext) => boolean | Promise<boolean>;
 }
 
@@ -101,19 +112,34 @@ export interface WreqInit extends Omit<
   body?: BodyInit | null;
   /** Abort signal controlling request cancellation. */
   signal?: AbortSignal | null;
-  /** Base URL resolved against relative request inputs. */
+  /**
+   * Base URL that relative request inputs are resolved against with standard URL rules
+   * (`new URL(input, baseURL)`): absolute inputs ignore it, `'/users'` replaces the whole base path,
+   * and `'users'` replaces the base's last segment unless the base ends with `/`
+   * (`baseURL: 'https://api.example.com/v1/'` + `'users'` -> `/v1/users`).
+   */
   baseURL?: string;
-  /** Query parameters appended to the final request URL. */
+  /**
+   * Query parameters added to the final request URL (before any `#fragment`). A key that is
+   * already in the URL's query is replaced; the rest of the existing query is kept as written.
+   * `null` / `undefined` values are skipped.
+   */
   query?: Record<string, string | number | boolean | null | undefined>;
   /** Browser fingerprint profile or automatic profile selection strategy. */
   browser?: BrowserEmulation;
   /** Custom multipart boundary. FormData uses a WebKit-style boundary by default. */
   multipartBoundary?: string;
   /** Explicit proxy URL, or `false` to disable proxies entirely. */
-  proxy?: string | false;
+  proxy?: string | URL | false;
   /** DNS overrides used for hostname resolution. */
   dns?: DnsOptions;
-  /** Total request timeout in milliseconds. */
+  /**
+   * Total request timeout in milliseconds. Off by default, as in browsers and the Fetch standard
+   * (`0` also means off). It runs from the start of the request until the response body has been
+   * read completely, so it also bounds streaming responses, SSE and large downloads: reading the
+   * body fails once it expires. Use `readTimeout` as an idle limit for long-lived streams.
+   * It covers one attempt; each retry and each redirect hop gets a fresh budget.
+   */
   timeout?: number;
   /** Read timeout in milliseconds while receiving the response body. */
   readTimeout?: number;
@@ -133,9 +159,17 @@ export interface WreqInit extends Omit<
   retry?: number | RetryOptions;
   /** Redirect handling mode. */
   redirect?: RedirectMode;
-  /** Maximum number of redirects followed automatically. */
+  /**
+   * Maximum number of redirects followed automatically (default 20); exceeding it rejects with
+   * `ERR_TOO_MANY_REDIRECTS`. As in browsers there is no loop detection: a redirect may revisit a
+   * URL, and an endless loop ends at this limit.
+   */
   maxRedirects?: number;
-  /** Cookie jar used to read and persist cookies. */
+  /**
+   * Cookie jar used to read and persist cookies. A `Cookie` header you pass yourself is merged with
+   * the jar's cookies (jar cookies first; on a name clash the jar's value wins). Your own cookie is
+   * kept on same-origin redirect hops and dropped from the first cross-origin hop onwards.
+   */
   cookieJar?: CookieJar;
   /** Throws `HTTPError` for disallowed status codes when `true`. */
   throwHttpErrors?: boolean;
@@ -238,7 +272,13 @@ export interface WreqResponseMeta {
   readonly contentLength?: number;
   /** TLS peer certificate information when requested. */
   readonly tls?: TlsPeerInfo;
-  /** Converts the response body into a Node.js readable stream. */
+  /**
+   * Converts the response body into a Node.js readable stream.
+   *
+   * This reads the body itself, exactly like `Readable.fromWeb(response.body)`: the body can be
+   * consumed once, so `text()`, `json()` and friends reject afterwards. Call `response.clone()`
+   * first if you need both.
+   */
   readable(): import('node:stream').Readable;
   /** Prevents this response's connection from returning to the native pool. */
   forbidConnectionReuse(): boolean;

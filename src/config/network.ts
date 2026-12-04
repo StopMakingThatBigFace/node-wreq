@@ -7,7 +7,40 @@ import type {
 } from '../types';
 import { isIP } from 'node:net';
 
-export function normalizeProxyOptions(proxy: WreqInit['proxy']): {
+/** Describes a value's type for option validation messages. */
+export function describeType(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+
+  if (Array.isArray(value)) {
+    return 'an array';
+  }
+
+  if (typeof value === 'object') {
+    return `an instance of ${(value as object).constructor?.name ?? 'Object'}`;
+  }
+
+  return `type ${typeof value}`;
+}
+
+export function assertOptionalString(value: unknown, name: string): void {
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw new TypeError(`${name} must be a string, received ${describeType(value)}`);
+  }
+}
+
+export function assertOptionalObject(value: unknown, name: string): void {
+  if (
+    value !== undefined &&
+    value !== null &&
+    (typeof value !== 'object' || Array.isArray(value))
+  ) {
+    throw new TypeError(`${name} must be an object, received ${describeType(value)}`);
+  }
+}
+
+export function normalizeProxyOptions(proxy: WreqInit['proxy'] | WebSocketInit['proxy']): {
   proxy?: string;
   disableSystemProxy?: boolean;
 } {
@@ -16,6 +49,15 @@ export function normalizeProxyOptions(proxy: WreqInit['proxy']): {
       proxy: undefined,
       disableSystemProxy: true,
     };
+  }
+
+  // Anything else that is not a string would otherwise be dropped, sending the request direct.
+  if (proxy instanceof URL) {
+    return { proxy: proxy.href, disableSystemProxy: false };
+  }
+
+  if (proxy !== undefined && proxy !== null && typeof proxy !== 'string') {
+    throw new TypeError(`proxy must be a string, URL, or false, received ${describeType(proxy)}`);
   }
 
   return {
@@ -39,6 +81,31 @@ export function normalizeTcpLinger(value?: number): number | undefined {
 export function normalizeDnsOptions(dns?: DnsOptions): NativeDnsOptions | undefined {
   if (!dns) {
     return undefined;
+  }
+
+  assertOptionalObject(dns, 'dns');
+  assertOptionalString(dns.doh, 'dns.doh');
+  assertOptionalString(dns.dot, 'dns.dot');
+  assertOptionalObject(dns.hosts, 'dns.hosts');
+
+  if (
+    dns.servers !== undefined &&
+    dns.servers !== null &&
+    typeof dns.servers !== 'string' &&
+    !(Array.isArray(dns.servers) && dns.servers.every((server) => typeof server === 'string'))
+  ) {
+    throw new TypeError('dns.servers must be a string or an array of strings');
+  }
+
+  for (const [hostname, value] of Object.entries(dns.hosts ?? {})) {
+    if (
+      typeof value !== 'string' &&
+      !(Array.isArray(value) && value.every((address) => typeof address === 'string'))
+    ) {
+      throw new TypeError(
+        `dns.hosts[${JSON.stringify(hostname)}] must be a string or an array of strings`
+      );
+    }
   }
 
   const doh = dns.doh?.trim();
@@ -121,6 +188,12 @@ type NormalizedLocalBind = {
 };
 
 export function normalizeLocalBindOptions(input: BindInput): NormalizedLocalBind {
+  assertOptionalString(input.localAddress, 'localAddress');
+  assertOptionalString(input.interface, 'interface');
+  assertOptionalObject(input.localAddresses, 'localAddresses');
+  assertOptionalString(input.localAddresses?.ipv4, 'localAddresses.ipv4');
+  assertOptionalString(input.localAddresses?.ipv6, 'localAddresses.ipv6');
+
   const localAddress = input.localAddress?.trim();
   const interfaceName = input.interface?.trim();
   const ipv4 = input.localAddresses?.ipv4?.trim();

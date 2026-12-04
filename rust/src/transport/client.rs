@@ -2,20 +2,22 @@ use crate::store::client_store::{get_client, insert_client};
 use crate::transport::dns::configure_client_builder as configure_dns;
 use crate::transport::tls::configure_client_builder as configure_tls;
 use crate::transport::types::{
-    CertificateAuthorityOptions, DnsOptions, LocalBindOptions, PoolIdleTimeout, RequestOptions,
-    TlsDangerOptions, TlsDebugOptions, TlsIdentityOptions, WebSocketConnectOptions,
+    CertificateAuthorityOptions, DnsOptions, PoolIdleTimeout, RequestOptions, TlsDangerOptions,
+    TlsDebugOptions, TlsIdentityOptions, WebSocketConnectOptions,
 };
 use anyhow::{Context, Result};
 use std::time::Duration;
 use wreq::tls::session::LruTlsSessionCache;
-use wreq::{Client, Emulation};
+use wreq::Client;
 
+/// What a native client is built from: only options that wreq accepts on the client builder
+/// alone. Proxies, browser profiles, local addresses and the HTTP version are set per request,
+/// and wreq keeps their connections and TLS sessions apart, so they never need a client of their
+/// own.
 #[derive(Clone)]
 struct ClientConfig {
     owner: Option<u64>,
     cache_key: Option<String>,
-    emulation: Emulation,
-    proxy: Option<String>,
     disable_system_proxy: bool,
     dns: Option<DnsOptions>,
     timeout: Option<u64>,
@@ -25,9 +27,6 @@ struct ClientConfig {
     pool_max_idle_per_host: Option<usize>,
     pool_max_size: Option<usize>,
     tls_session_cache_capacity: Option<usize>,
-    http1_only: bool,
-    http2_only: bool,
-    local_bind: Option<LocalBindOptions>,
     tls_identity: Option<TlsIdentityOptions>,
     certificate_authority: Option<CertificateAuthorityOptions>,
     tls_debug: Option<TlsDebugOptions>,
@@ -39,8 +38,6 @@ impl From<&RequestOptions> for ClientConfig {
         Self {
             owner: options.client_id,
             cache_key: options.client_cache_key.clone(),
-            emulation: options.emulation.clone(),
-            proxy: options.proxy.clone(),
             disable_system_proxy: options.disable_system_proxy,
             dns: options.dns.clone(),
             timeout: None,
@@ -50,9 +47,6 @@ impl From<&RequestOptions> for ClientConfig {
             pool_max_idle_per_host: options.pool_max_idle_per_host,
             pool_max_size: options.pool_max_size,
             tls_session_cache_capacity: options.tls_session_cache_capacity,
-            http1_only: options.http1_only,
-            http2_only: options.http2_only,
-            local_bind: options.local_bind.clone(),
             tls_identity: options.tls_identity.clone(),
             certificate_authority: options.certificate_authority.clone(),
             tls_debug: options.tls_debug.clone(),
@@ -66,8 +60,6 @@ impl From<&WebSocketConnectOptions> for ClientConfig {
         Self {
             owner: options.client_id,
             cache_key: options.client_cache_key.clone(),
-            emulation: options.emulation.clone(),
-            proxy: options.proxy.clone(),
             disable_system_proxy: options.disable_system_proxy,
             dns: options.dns.clone(),
             timeout: options.timeout,
@@ -77,9 +69,6 @@ impl From<&WebSocketConnectOptions> for ClientConfig {
             pool_max_idle_per_host: options.pool_max_idle_per_host,
             pool_max_size: options.pool_max_size,
             tls_session_cache_capacity: options.tls_session_cache_capacity,
-            http1_only: false,
-            http2_only: false,
-            local_bind: options.local_bind.clone(),
             tls_identity: options.tls_identity.clone(),
             certificate_authority: options.certificate_authority.clone(),
             tls_debug: options.tls_debug.clone(),
@@ -113,14 +102,92 @@ async fn resolve_client(config: ClientConfig) -> Result<Client> {
     })
 }
 
+/// Applies a proxy and a local socket binding to a request or WebSocket request builder; both
+/// expose the same per-request methods.
+macro_rules! route_request {
+    ($builder:expr, $proxy:expr, $local_bind:expr) => {{
+        let mut builder = $builder;
+
+        if let Some(proxy_url) = $proxy {
+            let proxy = wreq::Proxy::all(proxy_url).context("Failed to create proxy")?;
+            builder = builder.proxy(proxy);
+        }
+
+        if let Some(local_bind) = $local_bind {
+            if let Some(address) = local_bind.address {
+                builder = builder.local_address(address);
+            }
+            if local_bind.ipv4.is_some() || local_bind.ipv6.is_some() {
+                builder = builder.local_addresses(local_bind.ipv4, local_bind.ipv6);
+            }
+            if let Some(interface) =
+                $crate::transport::client::supported_interface(local_bind.interface)?
+            {
+                #[cfg(any(
+                    target_os = "android",
+                    target_os = "fuchsia",
+                    target_os = "illumos",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "solaris",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos",
+                ))]
+                {
+                    builder = builder.interface(interface);
+                }
+                #[cfg(not(any(
+                    target_os = "android",
+                    target_os = "fuchsia",
+                    target_os = "illumos",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "solaris",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos",
+                )))]
+                {
+                    let _ = interface;
+                }
+            }
+        }
+
+        builder
+    }};
+}
+pub(crate) use route_request;
+
+/// Checks that `interface` can be honoured here. wreq has no device binding on other platforms,
+/// and silently using the default route would defeat the point of the option.
+pub(crate) fn supported_interface(interface: Option<String>) -> Result<Option<String>> {
+    let supported = cfg!(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "solaris",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos",
+    ));
+
+    match interface {
+        Some(_) if !supported => anyhow::bail!("`interface` is not supported on this platform"),
+        interface => Ok(interface),
+    }
+}
+
 async fn build_client(config: ClientConfig) -> Result<Client> {
-    let mut builder = Client::builder().emulation(config.emulation);
+    let mut builder = Client::builder();
 
     if config.disable_system_proxy {
         builder = builder.no_proxy();
-    } else if let Some(proxy_url) = &config.proxy {
-        let proxy = wreq::Proxy::all(proxy_url).context("Failed to create proxy")?;
-        builder = builder.proxy(proxy);
     }
 
     builder = configure_dns(builder, config.dns).await?;
@@ -158,65 +225,5 @@ async fn build_client(config: ClientConfig) -> Result<Client> {
     if let Some(capacity) = config.tls_session_cache_capacity {
         builder = builder.tls_session_cache(LruTlsSessionCache::new(capacity));
     }
-    if config.http1_only {
-        builder = builder.http1_only();
-    }
-    if config.http2_only {
-        builder = builder.http2_only();
-    }
-
-    builder = configure_local_bind(builder, config.local_bind);
-
     builder.build().context("Failed to build HTTP client")
-}
-
-fn configure_local_bind(
-    mut builder: wreq::ClientBuilder,
-    local_bind: Option<LocalBindOptions>,
-) -> wreq::ClientBuilder {
-    let Some(local_bind) = local_bind else {
-        return builder;
-    };
-
-    if let Some(address) = local_bind.address {
-        builder = builder.local_address(address);
-    }
-    if local_bind.ipv4.is_some() || local_bind.ipv6.is_some() {
-        builder = builder.local_addresses(local_bind.ipv4, local_bind.ipv6);
-    }
-    if let Some(interface) = local_bind.interface {
-        #[cfg(any(
-            target_os = "android",
-            target_os = "fuchsia",
-            target_os = "illumos",
-            target_os = "ios",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "solaris",
-            target_os = "tvos",
-            target_os = "visionos",
-            target_os = "watchos",
-        ))]
-        {
-            builder = builder.interface(interface);
-        }
-
-        #[cfg(not(any(
-            target_os = "android",
-            target_os = "fuchsia",
-            target_os = "illumos",
-            target_os = "ios",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "solaris",
-            target_os = "tvos",
-            target_os = "visionos",
-            target_os = "watchos",
-        )))]
-        {
-            let _ = interface;
-        }
-    }
-
-    builder
 }

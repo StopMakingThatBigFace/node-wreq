@@ -11,8 +11,25 @@ import type {
   TlsIdentity,
 } from '../types';
 import { Buffer } from 'node:buffer';
+import { assertOptionalObject, assertOptionalString, describeType } from './network';
 
-function toBuffer(input: TlsDataInput | TlsBinaryInput): Buffer {
+function assertOptionalBoolean(value: unknown, name: string): void {
+  if (value !== undefined && value !== null && typeof value !== 'boolean') {
+    throw new TypeError(`${name} must be a boolean, received ${describeType(value)}`);
+  }
+}
+
+function toBuffer(input: TlsDataInput | TlsBinaryInput, name: string): Buffer {
+  if (
+    typeof input !== 'string' &&
+    !(input instanceof ArrayBuffer) &&
+    !ArrayBuffer.isView(input as unknown)
+  ) {
+    throw new TypeError(
+      `${name} must be a string, Buffer, ArrayBuffer, or typed array, received ${describeType(input)}`
+    );
+  }
+
   if (Buffer.isBuffer(input)) {
     return Buffer.from(input);
   }
@@ -33,16 +50,20 @@ export function normalizeTlsIdentity(identity?: TlsIdentity): NativeTlsIdentity 
     return undefined;
   }
 
+  assertOptionalObject(identity, 'tlsIdentity');
+
   if ('pfx' in identity) {
+    assertOptionalString(identity.passphrase, 'tlsIdentity.passphrase');
+
     return {
-      pfx: toBuffer(identity.pfx),
+      pfx: toBuffer(identity.pfx, 'tlsIdentity.pfx'),
       passphrase: identity.passphrase,
     };
   }
 
   return {
-    cert: toBuffer(identity.cert),
-    key: toBuffer(identity.key),
+    cert: toBuffer(identity.cert, 'tlsIdentity.cert'),
+    key: toBuffer(identity.key, 'tlsIdentity.key'),
   };
 }
 
@@ -53,7 +74,12 @@ export function normalizeCertificateAuthority(
     return undefined;
   }
 
-  const certs = (Array.isArray(authority.cert) ? authority.cert : [authority.cert]).map(toBuffer);
+  assertOptionalObject(authority, 'ca');
+  assertOptionalBoolean(authority.includeDefaultRoots, 'ca.includeDefaultRoots');
+
+  const certs = (Array.isArray(authority.cert) ? authority.cert : [authority.cert]).map((cert) =>
+    toBuffer(cert, 'ca.cert')
+  );
 
   if (certs.length === 0) {
     throw new TypeError('ca.cert must include at least one certificate');
@@ -69,6 +95,9 @@ export function normalizeTlsDebug(debug?: TlsDebugOptions): NativeTlsDebug | und
   if (!debug) {
     return undefined;
   }
+
+  assertOptionalObject(debug, 'tlsDebug');
+  assertOptionalBoolean(debug.peerCertificates, 'tlsDebug.peerCertificates');
 
   let keylogFromEnv: boolean | undefined;
   let keylogPath: string | undefined;
@@ -114,6 +143,11 @@ export function normalizeTlsDanger(danger?: TlsDangerOptions): NativeTlsDanger |
   if (!danger) {
     return undefined;
   }
+
+  assertOptionalObject(danger, 'tlsDanger');
+  assertOptionalBoolean(danger.certVerification, 'tlsDanger.certVerification');
+  assertOptionalBoolean(danger.verifyHostname, 'tlsDanger.verifyHostname');
+  assertOptionalBoolean(danger.sni, 'tlsDanger.sni');
 
   const normalized: NativeTlsDanger = {};
 

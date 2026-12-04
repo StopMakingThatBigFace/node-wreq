@@ -111,6 +111,8 @@ pub struct RequestOptions {
     pub client_cache_key: Option<String>,
     pub url: String,
     pub emulation: Emulation,
+    /// Identifies the options `emulation` was resolved from; see `RequestProfile`.
+    pub emulation_key: String,
     pub headers: Vec<(String, String)>,
     pub orig_headers: Vec<String>,
     pub method: String,
@@ -156,6 +158,8 @@ pub struct WebSocketConnectOptions {
     pub client_cache_key: Option<String>,
     pub url: String,
     pub emulation: Emulation,
+    /// Identifies the options `emulation` was resolved from; see `RequestProfile`.
+    pub emulation_key: String,
     pub headers: Vec<(String, String)>,
     pub orig_headers: Vec<String>,
     pub proxy: Option<String>,
@@ -190,6 +194,8 @@ pub struct WebSocketConnection {
     pub protocol: Option<String>,
     pub extensions: Option<String>,
     pub url: String,
+    /// Raw `Set-Cookie` values from the handshake response.
+    pub set_cookies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,5 +206,8 @@ pub enum WebSocketReadResult {
         code: u16,
         reason: String,
         was_clean: bool,
+        /// Set when this end had to fail the connection (a protocol violation by the peer), as
+        /// opposed to the connection merely going away.
+        failure: Option<String>,
     },
 }

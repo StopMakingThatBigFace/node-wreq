@@ -1,4 +1,5 @@
 import type {
+  HttpMethod,
   NativeRequestOptions,
   ResolvedOptions,
   ResolvedRetryOptions,
@@ -19,7 +20,11 @@ import {
   normalizeTlsIdentity,
 } from '../../config/tls';
 import { Headers } from '../../headers';
-import { createNativeClientCacheKey } from '../../native/client-cache';
+import {
+  createNativeClientCacheKey,
+  IMPLICIT_NATIVE_CLIENT_ID,
+  isRandomBrowserMode,
+} from '../../native/client-cache';
 import { normalizeBrowserEmulation, normalizeMethod } from '../../native/index';
 import { Request } from '../request';
 
@@ -31,22 +36,43 @@ const DEFAULT_RETRY_ERROR_CODES = [
   'ECONNREFUSED',
   'EPIPE',
   'ETIMEDOUT',
-  'ERR_ABORTED',
   'ERR_TIMEOUT',
 ];
+
+function queryParamName(pair: string): string | undefined {
+  return new URLSearchParams(pair).keys().next().value;
+}
 
 function appendQuery(url: URL, query: WreqInit['query']): void {
   if (!query) {
     return;
   }
 
+  const params = new URLSearchParams();
+
   for (const [key, value] of Object.entries(query)) {
     if (value === undefined || value === null) {
       continue;
     }
 
-    url.searchParams.set(key, String(value));
+    params.set(key, String(value));
   }
+
+  const serialized = params.toString();
+
+  if (serialized === '') {
+    return;
+  }
+
+  // Editing `url.searchParams` would re-serialize the whole query (`%20` -> `+`, `flag` ->
+  // `flag=`, `,` -> `%2C`), changing the parts the caller wrote. Only the pairs that `query`
+  // overrides are dropped; the rest of the original query is kept byte for byte.
+  const kept = url.search
+    .slice(1)
+    .split('&')
+    .filter((pair) => pair !== '' && !params.has(queryParamName(pair) ?? ''));
+
+  url.search = [...kept, serialized].join('&');
 }
 
 function resolveUrl(rawUrl: string | URL, baseURL?: string, query?: WreqInit['query']): string {
@@ -62,7 +88,9 @@ export function resolveRetryOptions(retry?: WreqInit['retry']): ResolvedRetryOpt
 
   return {
     limit: configured?.limit ?? 0,
-    methods: configured?.methods ?? [...DEFAULT_RETRY_METHODS],
+    methods: configured?.methods
+      ? configured.methods.map((method) => String(method).toUpperCase() as HttpMethod)
+      : [...DEFAULT_RETRY_METHODS],
     statusCodes: configured?.statusCodes ?? [...DEFAULT_RETRY_STATUS_CODES],
     errorCodes: configured?.errorCodes ?? [...DEFAULT_RETRY_ERROR_CODES],
     backoff: configured?.backoff,
@@ -146,6 +174,14 @@ export async function buildNativeRequest(
     throw new TypeError('http1Only and http2Only cannot both be true');
   }
 
+  // A browser with HTTP/2 switched off does not offer `h2` at all; offering it and then speaking
+  // HTTP/2 with non-browser settings would be a fingerprint no browser has.
+  const http2Disabled = browser.browserHttp2 === false;
+
+  if (http2Disabled && options.http2Only) {
+    throw new TypeError('browser.http2: false conflicts with http2Only');
+  }
+
   const multipartUpload = request._prepareMultipartUpload();
   const bodyStreamUpload = multipartUpload ? undefined : request._prepareBodyStreamUpload();
 
@@ -178,7 +214,7 @@ export async function buildNativeRequest(
       tlsSessionCacheCapacity: options.tlsSessionCacheCapacity,
       disableDefaultHeaders: options.disableDefaultHeaders,
       compress: options.compress,
-      http1Only: options.http1Only,
+      http1Only: http2Disabled ? true : options.http1Only,
       http2Only: options.http2Only,
       ...localBind,
       tlsIdentity,
@@ -189,7 +225,12 @@ export async function buildNativeRequest(
       forbidConnectionReuse: options.forbidConnectionReuse,
     };
 
-    if (clientId !== undefined) {
+    // Only reachable when an init hook switched a top-level fetch to a random mode: keep the
+    // per-request profile instead of pinning one for every implicit caller.
+    const sharesRandomProfile =
+      clientId === IMPLICIT_NATIVE_CLIENT_ID && isRandomBrowserMode(browser.browserMode);
+
+    if (clientId !== undefined && !sharesRandomProfile) {
       nativeOptions.clientId = clientId;
       nativeOptions.clientCacheKey = createNativeClientCacheKey(nativeOptions);
     }

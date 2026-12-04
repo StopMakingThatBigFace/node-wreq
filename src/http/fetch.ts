@@ -8,8 +8,18 @@ import {
   runBeforeRetryHooks,
   runInitHooks,
 } from '../hooks';
+import {
+  allocateNativeClientId,
+  IMPLICIT_NATIVE_CLIENT_ID,
+  isRandomBrowserMode,
+} from '../native/client-cache';
 import { normalizeMethod } from '../native/index';
-import { loadCookiesIntoRequest, persistResponseCookies } from './pipeline/cookies';
+import { nativeReleaseClient } from '../native/request';
+import {
+  loadCookiesIntoRequest,
+  persistResponseCookies,
+  readManualCookie,
+} from './pipeline/cookies';
 import { dispatchNativeRequest, reportStats } from './pipeline/dispatch';
 import { isResponseStatusAllowed, normalizeRequestError, throwIfAborted } from './pipeline/errors';
 import { mergeInputAndInit } from './pipeline/input';
@@ -39,7 +49,24 @@ export async function fetch(
   input: RequestInput,
   init?: WreqInit | globalThis.RequestInit
 ): Promise<Response> {
-  return fetchWithNativeClient(input, init as WreqInit | undefined);
+  const wreqInit = init as WreqInit | undefined;
+  const browser = wreqInit?.browser;
+
+  // Calls with the same transport options share native clients, so connections and TLS sessions
+  // are reused across calls the way a browser profile reuses them.
+  if (typeof browser !== 'object' || browser === null || !isRandomBrowserMode(browser.mode)) {
+    return fetchWithNativeClient(input, wreqInit, IMPLICIT_NATIVE_CLIENT_ID);
+  }
+
+  // A shared client would pin the first random profile for the whole process. Instead each call
+  // gets its own: one random identity for all of its redirect hops and retries.
+  const clientId = allocateNativeClientId();
+
+  try {
+    return await fetchWithNativeClient(input, wreqInit, clientId);
+  } finally {
+    nativeReleaseClient(clientId);
+  }
 }
 
 /** @internal Performs a request using a reusable native client owner. */
@@ -60,21 +87,33 @@ export async function fetchWithNativeClient(
   const options = resolveOptions(merged.init);
   let request = createRequest(merged.urlInput, options);
   const redirectChain: RedirectEntry[] = [];
-  const visitedRedirectTargets = new Set<string>([request.url]);
+  // The caller's own Cookie value; jar cookies are merged into it afresh on every attempt.
+  let manualCookie = options.cookieJar ? readManualCookie(request.headers) : undefined;
   let referrerPolicy = DEFAULT_REDIRECT_REFERRER_POLICY;
   let attempt = 1;
+  let pendingRetryDelay: RetryDecisionContext | undefined;
 
   while (true) {
-    const startTime = Date.now();
+    let startTime = Date.now();
+    // The response currently owned by this loop: it is cancelled on any failure that does not
+    // hand it to the caller through `error.response`, so its connection is not left checked out.
+    let inFlight: Response | undefined;
+    // Errors raised after the retry policy was already consulted for this attempt.
+    let decidedError: RequestError | undefined;
 
     try {
-      throwIfAborted(options.signal);
+      if (pendingRetryDelay) {
+        const delayContext = pendingRetryDelay;
 
-      if (options.cookieJar) {
-        request.headers.delete('cookie');
+        pendingRetryDelay = undefined;
+
+        await runRetryDelay(delayContext, options.retry, options.signal);
+        startTime = Date.now();
       }
 
-      await loadCookiesIntoRequest(options.cookieJar, request);
+      throwIfAborted(options.signal);
+
+      await loadCookiesIntoRequest(options.cookieJar, request, manualCookie);
 
       const shortCircuit = await runBeforeRequestHooks(options.hooks, {
         request,
@@ -83,16 +122,15 @@ export async function fetchWithNativeClient(
         state,
       });
 
-      let response =
-        shortCircuit ??
-        (await dispatchNativeRequest(
-          await buildNativeRequest(request, options, clientId),
-          startTime,
-          options.signal
-        ));
+      inFlight = shortCircuit;
+      inFlight ??= await dispatchNativeRequest(
+        await buildNativeRequest(request, options, clientId),
+        startTime,
+        options.signal
+      );
 
       if (shortCircuit) {
-        response.setTimings({
+        inFlight.setTimings({
           startTime,
           responseStart: startTime,
           wait: 0,
@@ -101,13 +139,15 @@ export async function fetchWithNativeClient(
         });
       }
 
-      response = await runAfterResponseHooks(options.hooks, {
+      const response = await runAfterResponseHooks(options.hooks, {
         request,
         options,
         attempt,
         state,
-        response,
+        response: inFlight,
       });
+
+      inFlight = response;
 
       await reportStats(options.onStats, {
         request,
@@ -128,53 +168,39 @@ export async function fetchWithNativeClient(
         }
 
         if (options.redirect === 'error') {
-          throw new RequestError(`Redirect encountered for ${request.url}`, {
+          decidedError = new RequestError(`Redirect encountered for ${request.url}`, {
             code: 'ERR_REDIRECT',
             request,
             response,
             attempt,
           });
+
+          throw decidedError;
         }
 
         if (redirectChain.length >= options.maxRedirects) {
-          throw new RequestError(`Maximum redirects exceeded: ${options.maxRedirects}`, {
+          decidedError = new RequestError(`Maximum redirects exceeded: ${options.maxRedirects}`, {
             code: 'ERR_TOO_MANY_REDIRECTS',
             request,
             response,
             attempt,
           });
+
+          throw decidedError;
         }
 
         const nextUrl = resolveRedirectLocation(response, request.url);
-
-        if (visitedRedirectTargets.has(nextUrl)) {
-          throw new RequestError(`Redirect loop detected for ${nextUrl}`, {
-            code: 'ERR_REDIRECT_LOOP',
-            request,
-            response,
-            attempt,
-          });
-        }
-
         const rewritten = rewriteRedirectMethod(normalizeMethod(request.method), response.status);
-
-        let nextRequest;
-
-        try {
-          nextRequest = rewritten.bodyDropped
-            ? request._replace({
-                url: nextUrl,
-                method: rewritten.method,
-                body: null,
-              })
-            : request._replace({
-                url: nextUrl,
-                method: rewritten.method,
-              });
-        } catch (error) {
-          await cancelResponseBody(response);
-          throw error;
-        }
+        const nextRequest = rewritten.bodyDropped
+          ? request._replace({
+              url: nextUrl,
+              method: rewritten.method,
+              body: null,
+            })
+          : request._replace({
+              url: nextUrl,
+              method: rewritten.method,
+            });
 
         stripRedirectSensitiveHeaders(
           nextRequest.headers,
@@ -191,7 +217,15 @@ export async function fetchWithNativeClient(
         );
 
         if (options.cookieJar) {
+          // Only the caller's own cookie survives into the hop (jar cookies are re-read for the
+          // new URL); stripRedirectSensitiveHeaders already removed it on a cross-origin hop.
+          const manualForHop = nextRequest.headers.has('cookie') ? manualCookie : undefined;
+
           nextRequest.headers.delete('cookie');
+
+          if (manualForHop !== undefined) {
+            nextRequest.headers.set('cookie', manualForHop);
+          }
         }
 
         const redirectEntry = toRedirectEntry(request.url, response, nextUrl, nextRequest.method);
@@ -208,7 +242,14 @@ export async function fetchWithNativeClient(
           redirectChain: [...redirectChain, redirectEntry],
         });
 
+        if (options.cookieJar) {
+          // Whatever Cookie value the hop carries now (possibly set by a beforeRedirect hook) is
+          // the manual part from here on.
+          manualCookie = readManualCookie(nextRequest.headers);
+        }
+
         await cancelResponseBody(response);
+        inFlight = undefined;
 
         redirectChain.push({
           ...redirectEntry,
@@ -216,7 +257,6 @@ export async function fetchWithNativeClient(
           method: normalizeMethod(nextRequest.method),
         });
 
-        visitedRedirectTargets.add(nextRequest.url);
         request = nextRequest;
         continue;
       }
@@ -251,71 +291,94 @@ export async function fetchWithNativeClient(
         });
 
         await cancelResponseBody(response);
-        await runRetryDelay({ ...retryContext, error: retryError }, options.retry);
+        inFlight = undefined;
+        pendingRetryDelay = { ...retryContext, error: retryError };
         attempt = nextAttempt;
         continue;
       }
 
       if (!isResponseStatusAllowed(response.status, options)) {
-        throw new HTTPError(`Request failed with status ${response.status}`, response.status, {
-          request,
-          response,
-          attempt,
-        });
+        decidedError = new HTTPError(
+          `Request failed with status ${response.status}`,
+          response.status,
+          {
+            request,
+            response,
+            attempt,
+          }
+        );
+
+        throw decidedError;
       }
 
       return finalizeResponse(response, redirectChain);
     } catch (error: unknown) {
       const normalizedError = normalizeRequestError(error, request, attempt);
-      const errorEndTime = Date.now();
 
-      await reportStats(options.onStats, {
-        request,
-        attempt,
-        timings: {
-          startTime,
-          responseStart: errorEndTime,
-          wait: errorEndTime - startTime,
-          endTime: errorEndTime,
-          total: errorEndTime - startTime,
-        },
-        error: normalizedError,
-        response: normalizedError.response,
-      });
+      if (inFlight && normalizedError.response !== inFlight) {
+        await cancelResponseBody(inFlight);
+      }
 
-      const nextAttempt = attempt + 1;
-      const retryContext: RetryDecisionContext = {
-        request,
-        options,
-        attempt: nextAttempt,
-        state,
-        error: normalizedError,
-        response: normalizedError.response,
-      };
+      let finalError: Error;
 
-      if (await shouldRetryRequest(retryContext, options.retry)) {
-        await runBeforeRetryHooks(options.hooks, {
+      try {
+        const errorEndTime = Date.now();
+
+        await reportStats(options.onStats, {
+          request,
+          attempt,
+          timings: {
+            startTime,
+            responseStart: errorEndTime,
+            wait: errorEndTime - startTime,
+            endTime: errorEndTime,
+            total: errorEndTime - startTime,
+          },
+          error: normalizedError,
+          response: normalizedError.response,
+        });
+
+        const nextAttempt = attempt + 1;
+        const retryContext: RetryDecisionContext = {
           request,
           options,
           attempt: nextAttempt,
           state,
           error: normalizedError,
           response: normalizedError.response,
+        };
+
+        const alreadyDecided = decidedError !== undefined && error === decidedError;
+
+        if (!alreadyDecided && (await shouldRetryRequest(retryContext, options.retry))) {
+          await runBeforeRetryHooks(options.hooks, {
+            request,
+            options,
+            attempt: nextAttempt,
+            state,
+            error: normalizedError,
+            response: normalizedError.response,
+          });
+
+          await cancelResponseBody(normalizedError.response);
+          pendingRetryDelay = retryContext;
+          attempt = nextAttempt;
+          continue;
+        }
+
+        finalError = await runBeforeErrorHooks(options.hooks, {
+          request,
+          options,
+          attempt,
+          state,
+          error: normalizedError,
         });
-
+      } catch (callbackError: unknown) {
+        // A throwing onStats/shouldRetry/hook replaces the error, so nobody can read the response
+        // attached to the original one any more.
         await cancelResponseBody(normalizedError.response);
-        await runRetryDelay(retryContext, options.retry);
-        attempt = nextAttempt;
-        continue;
+        throw callbackError;
       }
-
-      const finalError = await runBeforeErrorHooks(options.hooks, {
-        request,
-        options,
-        attempt,
-        state,
-        error: normalizedError,
-      });
 
       throw finalError;
     }

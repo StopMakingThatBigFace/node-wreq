@@ -53,9 +53,9 @@ export class ResponseMeta implements WreqResponseMeta {
       : undefined;
   }
 
-  /** Converts the response body into a Node.js readable stream. */
+  /** Converts the response body into a Node.js readable stream, consuming the body. */
   readable(): Readable {
-    const body = this.response.clone().body;
+    const body = this.response.body;
 
     return body ? Readable.fromWeb(body) : Readable.from([]);
   }

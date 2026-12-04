@@ -68,7 +68,7 @@ Node.js 20+ is required.
 import { fetch } from 'node-wreq';
 
 const response = await fetch('https://httpbin.org/get', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
 });
 
 console.log(response.status);
@@ -82,7 +82,7 @@ import { createClient } from 'node-wreq';
 
 const client = createClient({
   baseURL: 'https://httpbin.org',
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   headers: {
     'x-client': 'node-wreq',
   },
@@ -118,7 +118,7 @@ const response = await fetch('https://httpbin.org/get', {
   timeout: 15_000,
 });
 
-const body = await response.json();
+const body = await response.json<{ args: Record<string, string> }>();
 
 console.log(response.ok);
 console.log(body.args);
@@ -131,7 +131,7 @@ import { fetch } from 'node-wreq';
 
 const response = await fetch('https://api.example.com/items', {
   method: 'POST',
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   headers: {
     'content-type': 'application/json',
   },
@@ -181,7 +181,7 @@ const request = new Request('https://httpbin.org/post', {
 });
 
 const response = await fetch(request, {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
 });
 
 console.log(await response.json());
@@ -193,7 +193,7 @@ console.log(await response.json());
 
 ```ts
 const response = await fetch('https://example.com', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
 });
 
 console.log(response.status);
@@ -213,6 +213,10 @@ const readable = response.wreq.readable();
 readable.pipe(process.stdout);
 ```
 
+`readable()` consumes the body, the same as reading `response.body`: a body can be read once, so
+`text()`, `json()` and the other readers reject afterwards. Call `response.clone()` first if you
+need the body twice (the clone buffers what the other copy has not read yet).
+
 ## 🧩 <a id="client"></a>client   ·   [↑](#contents)
 
 Use `createClient(...)` when requests share defaults. A client also owns reusable native connection
@@ -227,6 +231,25 @@ and TLS-session pools; it is not just a JavaScript defaults wrapper.
 - retry policy
 - cookie jar
 
+How per-call options combine with client defaults:
+
+- a per-call option replaces the default; an option passed as `undefined` counts as not passed
+- `headers`: a per-call header replaces every default value of that name; the remaining defaults
+  go first, then the per-call headers in the order you gave them. With a `Request` input, its
+  headers are the per-call headers unless `init.headers` is given (which replaces them, as in Fetch)
+- `query`, `context`: merged key by key; `hooks`: default hooks run first; `retry`: merged field by field
+- `baseURL` uses standard URL resolution (`new URL(input, baseURL)`), so the trailing slash matters:
+
+| `baseURL`                     | input            | result                             |
+| ----------------------------- | ---------------- | ---------------------------------- |
+| `https://api.example.com/v1/` | `users`          | `https://api.example.com/v1/users` |
+| `https://api.example.com/v1`  | `users`          | `https://api.example.com/users`    |
+| `https://api.example.com/v1/` | `/users`         | `https://api.example.com/users`    |
+| any                           | `https://x.dev/` | `https://x.dev/` (base ignored)    |
+
+- `query` params are added before any `#fragment`; a key already in the URL's query is replaced, the
+  rest of the existing query is kept exactly as written
+
 ### shared defaults
 
 ```ts
@@ -234,7 +257,7 @@ import { createClient } from 'node-wreq';
 
 const client = createClient({
   baseURL: 'https://api.example.com',
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   timeout: 10_000,
   headers: {
     authorization: `Bearer ${process.env.API_TOKEN}`,
@@ -270,7 +293,7 @@ client.close();
 ```ts
 const base = createClient({
   baseURL: 'https://api.example.com',
-  browser: 'chrome_137',
+  browser: 'chrome_149',
 });
 
 const admin = base.extend({
@@ -330,8 +353,10 @@ await fetch('https://example.com', {
 });
 ```
 
-Set `browser.http2` to `false` when you want the selected TLS/profile identity without its
-HTTP/2 fingerprint settings. Set `browser.headers` to `false` to omit the profile's default
+Set `browser.http2` to `false` to behave like that browser with HTTP/2 switched off: the request
+stays on HTTP/1.1, ALPN offers only `http/1.1` and the profile's ALPS extension is dropped
+(`http1Only: true` does the same). With `http2Only`, ALPN offers only `h2`; no browser narrows its
+ALPN list like that, so it is visible in the TLS fingerprint. Set `browser.headers` to `false` to omit the profile's default
 headers and header ordering; the top-level `disableDefaultHeaders` option remains a convenient
 request-wide equivalent for the latter.
 
@@ -464,6 +489,14 @@ That jar can be:
 - DB-backed
 - anything else that matches the interface
 
+The jar decides which cookies are sent; the native transport decides how they are written. Over HTTP/1.1 they go out as one `Cookie: a=1; b=2` header. Over HTTP/2 each pair is sent as its own `cookie` field, the way browsers do it. A `Cookie` header you set by hand is treated the same way.
+
+A `Cookie` header you set by hand is combined with the jar's cookies into one header, rebuilt for every attempt and redirect hop:
+
+- jar cookies come first, then your own pairs
+- if both have a cookie with the same name, the jar's value is sent (so a cookie the server just updated wins over a stale hand-written one)
+- your own cookie follows same-origin redirects and is dropped from the first cross-origin hop onwards (as `authorization` is); jar cookies are looked up again for every hop's URL
+
 ### tiny in-memory jar
 
 ```ts
@@ -518,7 +551,7 @@ const cookieJar = {
 };
 
 const client = createClient({
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   cookieJar,
 });
 
@@ -565,6 +598,9 @@ Useful redirect facts:
 - `301` / `302` rewrite `POST` to `GET`
 - `303` rewrites to `GET` unless current method is `HEAD`
 - `307` / `308` preserve method and body
+- at most `maxRedirects` hops are followed (default `20`), then the request rejects with `ERR_TOO_MANY_REDIRECTS`
+- there is no loop detection, as in browsers and the Fetch standard: a redirect may go back to a URL it already visited (e.g. "set a cookie and redirect back"), and an endless loop ends at the `maxRedirects` limit
+- `authorization`, `cookie` and `proxy-authorization` are removed on cross-origin hops (a `cookieJar` still supplies its own cookies for the new URL)
 
 ### simple retries
 
@@ -608,9 +644,37 @@ const response = await fetch('https://example.com', {
 Defaults:
 
 - retry is off unless you enable it
-- default retry methods are `GET` and `HEAD`
-- default status codes include `408`, `425`, `429`, `500`, `502`, `503`, `504`
-- default error codes include `ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `ERR_TIMEOUT`
+- default retry methods are `GET` and `HEAD` (`methods` is matched case-insensitively)
+- default status codes are `408`, `425`, `429`, `500`, `502`, `503`, `504`
+- default error codes are `ECONNABORTED`, `ECONNRESET`, `ECONNREFUSED`, `EPIPE`, `ETIMEDOUT`,
+  `ERR_TIMEOUT`
+
+How a retry is decided and timed:
+
+- an abort (your `signal`, including `AbortSignal.timeout()`) is never retried, even if `ERR_ABORTED`
+  is in `errorCodes`; aborting while waiting for a backoff rejects right away
+- a request whose body is a `ReadableStream` or (async) iterable is not retried once the body has
+  been sent, since it cannot be read again; you get the original response or error instead
+- `shouldRetry` runs once per failed attempt and only after the checks above (attempts left, method,
+  status / error code) passed: it can veto a retry, not add one. Widen `statusCodes`, `errorCodes`
+  or `methods` to retry more
+- there is no default delay: without `backoff`, retries happen immediately. `Retry-After` is not
+  applied automatically; read it in `backoff` if you want it, and cap it yourself:
+
+```ts
+const response = await fetch('https://example.com', {
+  retry: {
+    limit: 3,
+    backoff: ({ attempt, response }) => {
+      const retryAfter = Number(response?.headers.get('retry-after'));
+
+      return Number.isFinite(retryAfter)
+        ? Math.min(retryAfter * 1000, 30_000)
+        : 2 ** attempt * 250;
+    },
+  },
+});
+```
 
 ## 📊 <a id="observability"></a>observability   ·   [↑](#contents)
 
@@ -639,7 +703,7 @@ await fetch('https://example.com', {
 
 ```ts
 const response = await fetch('https://example.com', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
 });
 
 console.log(response.wreq.timings);
@@ -660,7 +724,9 @@ Main error classes:
 - `TimeoutError`
 - `AbortError`
 - `WebSocketError`
-- `ERR_DNS`
+
+Every error carries a machine-readable `code` when one is available, for example `ERR_TIMEOUT`,
+`ERR_HTTP_STATUS`, or `ERR_DNS` for failed hostname lookups.
 
 Typical patterns:
 
@@ -676,7 +742,7 @@ try {
   if (error instanceof TimeoutError) {
     console.error('request timed out');
   } else if (error instanceof HTTPError) {
-    console.error('bad status', error.statusCode);
+    console.error('bad status', error.status);
   } else {
     console.error(error);
   }
@@ -696,7 +762,7 @@ You can use either:
 import { websocket } from 'node-wreq';
 
 const socket = await websocket('wss://echo.websocket.events', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   protocols: ['chat'],
 });
 
@@ -734,7 +800,7 @@ Useful when you want shared defaults like browser, proxy, or cookies:
 
 ```ts
 const client = createClient({
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   cookieJar: yourCookieJar,
 });
 
@@ -743,9 +809,22 @@ const socket = await client.websocket('wss://example.com/ws');
 
 Notes:
 
-- cookies from `cookieJar` are sent during handshake
+- cookies from `cookieJar` are sent during handshake, and `Set-Cookie` headers on the handshake response are stored back into it before `open` fires
+- the opening handshake fails after `timeout` ms (default `240000`), and `close()` waits `closeTimeout` ms (default `60000`, both as in Chromium) for the server's close frame; after that the connection is dropped and `close` fires with code `1006` and `wasClean: false`
+- received messages are buffered natively only up to a small bound; if your code stops the event loop, the socket stops being read instead of growing memory
+- a socket you stop referencing is closed once it is garbage collected, unless it still has `message`, `error` or `close` listeners (as in browsers); call `close()` when you are done
 - duplicate subprotocols are rejected
 - `httpVersion: '1.1' | '2'` explicitly selects the handshake HTTP version
+- the handshake is not a page navigation, so it does not carry the profile's navigation headers
+  (`accept`, `sec-fetch-*`, `upgrade-insecure-requests`, client hints, `priority`). With
+  Chromium-family profiles it is laid out like Chrome's: `Host`, `Connection`, `Pragma`,
+  `Cache-Control`, `User-Agent`, `Upgrade`, `Origin`, `Sec-WebSocket-Version`, `Accept-Encoding`,
+  `Accept-Language`, `Cookie`, your other headers, then `Sec-WebSocket-Key` and
+  `Sec-WebSocket-Protocol`. `Origin` is only sent when you pass one. Other profiles keep their
+  headers minus `sec-fetch-user` and `upgrade-insecure-requests`. `disableDefaultHeaders: true`
+  sends only your headers, in your order
+- unlike a browser, the handshake does not offer `permessage-deflate`, and wreq sends
+  `Connection: upgrade` in lowercase
 
 ## 🧪 <a id="networking"></a>networking / transport knobs   ·   [↑](#contents)
 
@@ -757,9 +836,27 @@ Everything else here is for debugging request shape, fingerprint-sensitive targe
 
 ```ts
 const response = await fetch('https://httpbin.org/anything', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   proxy: 'http://username:password@proxy.example.com:8080',
   timeout: 10_000,
+});
+```
+
+Timeouts:
+
+- there is no time limit by default, as in browsers and the Fetch standard: a request waits as
+  long as the connection stays alive. Pass `signal: AbortSignal.timeout(ms)` or `timeout`
+- `timeout` is the total budget for one attempt. It runs from the start of the request until the
+  response body has been read completely, so it also cuts off slow downloads, streamed bodies and
+  SSE / long-polling responses: reading the body fails once it expires. Each retry and each
+  redirect hop starts a fresh budget
+- `readTimeout` is the longest the response may stay idle between chunks, which suits long-lived
+  streams; `connectTimeout` limits connection setup. Both are off unless set
+
+```ts
+const events = await fetch('https://example.com/events', {
+  connectTimeout: 10_000,
+  readTimeout: 60_000,
 });
 ```
 
@@ -813,7 +910,7 @@ await fetch('https://example.com', {
 });
 ```
 
-For example, with `browser: 'chrome_137'`, the default request would normally include Chrome-like `sec-ch-*`, `sec-fetch-*`, `user-agent`, `accept`, and `accept-language` headers. With `disableDefaultHeaders: true`, those browser preset headers are skipped, while transport headers like `host` and `accept-encoding` may still be present.
+For example, with `browser: 'chrome_149'`, the default request would normally include Chrome-like `sec-ch-*`, `sec-fetch-*`, `user-agent`, `accept`, and `accept-language` headers. With `disableDefaultHeaders: true`, those browser preset headers are skipped, while transport headers like `host` and `accept-encoding` may still be present.
 
 ### exact header order
 
@@ -832,13 +929,28 @@ await fetch('https://example.com', {
 
 For example, this will preserve both the tuple order and the exact `x-lower` / `X-Mixed` casing you passed.
 
+While a browser profile's default headers are active, the profile also has a say in the order:
+
+- headers the profile does not define are sent first (after `Host`), in the order you gave them
+- headers the profile defines keep the profile's position, even when you override their value, so setting `accept-language` or `user-agent` does not move it to the front
+- with Chromium-family profiles, `cookie` is placed right before `priority`, where Chromium sends it
+- `Host` goes first and the profile's headers get the browser's HTTP/1.1 spelling
+  (`User-Agent`, `Sec-Fetch-Mode`, …; Chrome's `sec-ch-ua*` stay lowercase); names you pass keep
+  your spelling. HTTP/2 lowercases every name anyway
+- with Chromium-family profiles, requests that cannot use HTTP/2 (`http://` URLs without
+  `http2Only`, or `http1Only`) get Chrome's HTTP/1.1 layout: `Connection: keep-alive` right after
+  `Host`, and no `priority` header. Over `https://` the protocol is negotiated after the headers
+  are fixed, so those requests keep the HTTP/2 layout even when the server picks HTTP/1.1
+
+To take over the order completely, turn the profile headers off with `disableDefaultHeaders: true` (or `browser: { headers: false }`) and pass every header yourself.
+
 ### lower-level transport tuning
 
 If a browser preset gets you close but not all the way there:
 
 ```ts
 await fetch('https://example.com', {
-  browser: 'chrome_137',
+  browser: 'chrome_149',
   tlsOptions: {
     greaseEnabled: true,
     keyShares: ['X25519_MLKEM768', 'X25519', 'P256'],
@@ -865,8 +977,25 @@ settings remain intact.
 ### native connection and TLS-session pools
 
 `createClient()` reuses the underlying native `wreq::Client`, including HTTP keep-alive connections
-and TLS sessions. Builder-affecting per-request overrides automatically get an isolated client
-variant so a proxy, DNS, TLS, or browser change cannot reuse an incompatible pool.
+and TLS sessions. The browser profile, proxy, local address and HTTP version travel with each
+request, and wreq keeps their connections and TLS sessions apart inside one client: requests through
+two proxies, or with two profiles, never share a connection, and switching proxies per request does
+not create new clients. Only options that exist on the native client builder alone (DNS, TLS
+identity and trust, `connectTimeout`, `tcpLinger`, pool limits, the system-proxy switch) get a
+client variant of their own.
+
+Top-level `fetch()` calls (and WebSockets opened without a client) do the same through one implicit,
+process-wide owner: calls with the same options share connections and TLS sessions, the way
+requests from one browser profile do (cookies are never shared; they live in the cookie jar you
+pass). In `browser: { mode: 'random' }` or `'weighted-random'` a client picks one profile and keeps
+it, so each top-level call in those modes gets its own client: it keeps one identity across its
+redirects and retries while separate calls still draw separate identities. Use a `createClient()`
+instance to keep one random identity across calls. Proxy environment variables (`HTTP_PROXY`,
+`NO_PROXY`, ...) are part of the client key, but operating-system proxy settings are read only when
+a native client is built.
+
+Each owner keeps at most 64 client variants (and 64 resolved profiles) and drops the least recently
+used one beyond that; requests already running on a dropped variant finish normally.
 
 ```ts
 const client = createClient({

@@ -1,7 +1,22 @@
 import assert from 'node:assert';
+import { once } from 'node:events';
+import { createSecureServer, type IncomingHttpHeaders, type ServerHttp2Stream } from 'node:http2';
 import { describe, test } from 'node:test';
 import { createClient, fetch } from '../node-wreq';
+import { testCaPem, testServerCertPem, testServerKeyPem } from './fixtures/mtls';
 import { setupLocalTestServer } from './helpers/local-server';
+
+function cookieFields(rawHeaders: string[]): string[] {
+  const values: string[] = [];
+
+  for (let index = 0; index < rawHeaders.length; index += 2) {
+    if (rawHeaders[index].toLowerCase() === 'cookie') {
+      values.push(rawHeaders[index + 1]);
+    }
+  }
+
+  return values;
+}
 
 describe('cookies and redirects', () => {
   const { getBaseUrl } = setupLocalTestServer();
@@ -79,6 +94,127 @@ describe('cookies and redirects', () => {
 
     assert.ok(body.cookie.includes('session=abc123'), 'first cookie should be replayed');
     assert.ok(body.cookie.includes('csrf=token123'), 'second cookie should be replayed');
+  });
+
+  test('should send cookies as one combined field over HTTP/1.1', async () => {
+    const cookieJar = {
+      getCookies: () => [
+        { name: 'a', value: '1' },
+        { name: 'bb', value: '22' },
+        { name: 'ccc', value: 'x=y' },
+      ],
+      setCookie: () => {},
+    };
+
+    const jarResponse = await fetch(`${getBaseUrl()}/headers/raw`, { cookieJar });
+    const jarBody = await jarResponse.json<{ rawHeaders: string[] }>();
+
+    assert.deepStrictEqual(cookieFields(jarBody.rawHeaders), ['a=1; bb=22; ccc=x=y']);
+
+    const manualResponse = await fetch(`${getBaseUrl()}/headers/raw`, {
+      headers: [
+        ['X-Before', '1'],
+        ['Cookie', 'm=1;n=2'],
+        ['X-After', '2'],
+      ],
+    });
+
+    const manualBody = await manualResponse.json<{ rawHeaders: string[] }>();
+    const names = manualBody.rawHeaders.filter((_, index) => index % 2 === 0);
+
+    assert.deepStrictEqual(
+      cookieFields(manualBody.rawHeaders),
+      ['m=1;n=2'],
+      'a manual Cookie header should be forwarded untouched'
+    );
+
+    assert.deepStrictEqual(
+      names.slice(names.indexOf('Accept-Language')),
+      ['Accept-Language', 'Cookie'],
+      'the Cookie header should keep its spelling and come last, where Chromium puts it on HTTP/1.1'
+    );
+
+    assert.deepStrictEqual(names.slice(0, 4), ['Host', 'Connection', 'X-Before', 'X-After']);
+  });
+
+  test('should send each cookie as its own field over HTTP/2', async () => {
+    const server = createSecureServer({ key: testServerKeyPem, cert: testServerCertPem });
+
+    server.on(
+      'stream',
+      (
+        stream: ServerHttp2Stream,
+        _headers: IncomingHttpHeaders,
+        _flags: number,
+        rawHeaders: string[]
+      ) => {
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ rawHeaders }));
+      }
+    );
+
+    server.listen(0, '127.0.0.1');
+
+    await once(server, 'listening');
+
+    const address = server.address();
+
+    assert.ok(address && typeof address !== 'string');
+
+    const url = `https://localhost:${address.port}/`;
+    const client = createClient({
+      proxy: false,
+      retry: 0,
+      ca: { cert: testCaPem, includeDefaultRoots: false },
+    });
+
+    try {
+      const jarResponse = await client.fetch(url, {
+        cookieJar: {
+          getCookies: () => [
+            { name: 'a', value: '1' },
+            { name: 'bb', value: '22' },
+            { name: 'ccc', value: 'x=y' },
+          ],
+          setCookie: () => {},
+        },
+      });
+
+      const jarBody = await jarResponse.json<{ rawHeaders: string[] }>();
+
+      assert.deepStrictEqual(
+        cookieFields(jarBody.rawHeaders),
+        ['a=1', 'bb=22', 'ccc=x=y'],
+        'cookieJar cookies should be split into one field per pair, in jar order'
+      );
+
+      const manualResponse = await client.fetch(url, {
+        headers: [
+          ['x-before', '1'],
+          ['cookie', 'm=1;n=2'],
+          ['x-after', '2'],
+        ],
+      });
+
+      const manualBody = await manualResponse.json<{ rawHeaders: string[] }>();
+      const names = manualBody.rawHeaders.filter((_, index) => index % 2 === 0);
+
+      assert.deepStrictEqual(
+        cookieFields(manualBody.rawHeaders),
+        ['m=1', 'n=2'],
+        'a manual Cookie header should be split the same way'
+      );
+
+      assert.deepStrictEqual(
+        names.slice(names.indexOf('accept-language'), names.indexOf('priority') + 1),
+        ['accept-language', 'cookie', 'cookie', 'priority'],
+        'cookie fields should sit between accept-language and priority, as in Chromium'
+      );
+    } finally {
+      client.close();
+
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   test('should follow redirects manually and run beforeRedirect hooks', async () => {
@@ -294,7 +430,7 @@ describe('cookies and redirects', () => {
     );
   });
 
-  test('should reject redirect loops', async () => {
+  test('should end redirect loops at the redirect limit', async () => {
     await assert.rejects(
       async () => {
         await fetch(`${getBaseUrl()}/redirect/loop-a`);
@@ -302,7 +438,7 @@ describe('cookies and redirects', () => {
       (error: unknown) =>
         error instanceof Error &&
         'code' in (error as object) &&
-        (error as { code?: unknown }).code === 'ERR_REDIRECT_LOOP'
+        (error as { code?: unknown }).code === 'ERR_TOO_MANY_REDIRECTS'
     );
   });
 });

@@ -1,8 +1,14 @@
+import './client-pooling.spec';
 import './cookies-redirects.spec';
+import './errors-validation.spec';
+import './fingerprint.spec';
 import './hooks-retries.spec';
 import './http-client.spec';
 import './mtls.spec';
 import './package-exports.spec';
+import './pipeline.spec';
 import './response.spec';
+import './standards.spec';
 import './transport-features.spec';
+import './websocket-lifecycle.spec';
 import './websocket.spec';

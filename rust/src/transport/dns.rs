@@ -263,8 +263,7 @@ pub async fn configure_client_builder(
     mut client_builder: wreq::ClientBuilder,
     dns: Option<DnsOptions>,
 ) -> Result<wreq::ClientBuilder> {
-    client_builder = client_builder.no_hickory_dns();
-
+    // wreq is built without its `hickory-dns` feature, so the default resolver is the system one.
     let Some(dns) = dns else {
         return Ok(client_builder);
     };
